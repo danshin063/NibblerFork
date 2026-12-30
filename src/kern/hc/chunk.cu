@@ -8,10 +8,23 @@
 // Read::R16 (prompt_r16) is the exception: BF16 streams in prep and up (template flag R16), other bits by design.
 #include "src/kern/hc/common.cuh"
 
+#include <cstdlib>
+
+// Rows per sub-chunk. chunk384.cu and chunk768.cu compile this file again with other sizes (GA100 only, NIBBLER_HC_SUB below); this
+// one also holds the entry points.
+#ifndef HC_SUB
+#define HC_SUB 256
+#define HC_MAIN 1
+#endif
+#define HC_CAT2(a, b) a##b
+#define HC_CAT(a, b) HC_CAT2(a, b)
+#define HC_NAME(f) HC_CAT(f, HC_SUB)
+
 namespace fp4::hc::detail {
 namespace {
 
-constexpr int kSub = 256;   // rows per sub-chunk: R (8 MB), y (2 MB), xg (4 MB) and lo of one sub-chunk fit the 24 MiB L2
+constexpr int kSub = HC_SUB;   // 256: R (8 MB), y (2 MB), xg (4 MB) and lo of one sub-chunk fit the 24 MiB L2
+static_assert(kSub % 128 == 0);
 
 // Workspace (bytes): one sub-chunk at a time (the kernels of a call run in stream order).
 constexpr size_t kCwXg = 0;                                       // [kSub][8192] bf16(R' gain)
@@ -71,7 +84,7 @@ __device__ __forceinline__ int live_rows(const Read& a, int ncap) {
 
 // Rows of the next sub-chunk that down prefetches into L2; up prefetches the rest, a share per tile (measured: 128
 // beats 0, 64 and 192 by 2-5 %).
-constexpr int kPfDown = 128;
+constexpr int kPfDown = kSub / 2;
 
 // L2 prefetch of rows [r0, r1) of R (and of y when folding): prep's DRAM reads, issued while down and up compute
 // and DRAM would otherwise idle. Thread `part` of `nparts` takes every nparts-th KB.
@@ -88,11 +101,18 @@ __device__ __forceinline__ void prefetch_rows(const Read& a, int r0, int r1, int
         else prefetch_l2(yp + (o - rb), (uint32_t)min(kPf, rb + yb - o));
 }
 
+#if FP4_SM80
+// 32 bytes (8 f32) in two loads (8.0 has no 32-byte one), at L2 (data of earlier kernels). p must be 32-byte aligned.
+__device__ __forceinline__ void ldcg8(const float* p, float (&v)[8]) {
+    const float4 a = __ldcg(reinterpret_cast<const float4*>(p)), b = __ldcg(reinterpret_cast<const float4*>(p + 4));
+    v[0] = a.x, v[1] = a.y, v[2] = a.z, v[3] = a.w, v[4] = b.x, v[5] = b.y, v[6] = b.z, v[7] = b.w;
+#else
 // 32 bytes (8 f32) in one load, at L2 (data of earlier kernels). p must be 32-byte aligned.
 __device__ __forceinline__ void ldcg8(const float* p, float (&v)[8]) {
     asm volatile("ld.global.cg.v8.f32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8];"
                  : "=f"(v[0]), "=f"(v[1]), "=f"(v[2]), "=f"(v[3]), "=f"(v[4]), "=f"(v[5]), "=f"(v[6]), "=f"(v[7])
                  : "l"(p));
+#endif
 }
 
 // 16 bytes (8 BF16 stream values, prompt_r16) in one load, at L2. p must be 16-byte aligned.
@@ -210,7 +230,7 @@ __global__ void __launch_bounds__(kPrepThreads) prep_kernel(const Read a, const 
 // and load the next row while they compute this one. It folds, stores R' (up only reads it), xg and the scales, and
 // gives the injection weights: prep's values in other summation orders (per thread 8 d, the warp's xor tree, the 8
 // warps in order).
-constexpr int kP2Threads = 256, kP2Ctas = 48;
+constexpr int kP2Threads = 256, kP2Ctas = FP4_SM80 ? 148 : 48;   // GA100: 74 SMs, two each
 
 template <bool E4>
 __global__ void __launch_bounds__(kP2Threads, 1) prep2_kernel(const Read a, const int base, const int ncap) {
@@ -370,7 +390,8 @@ __global__ void __launch_bounds__(kP2Threads, 1) prep2_kernel(const Read a, cons
 // chains): its two halves are the trees of the even and of the odd chains, so CTA (s, h) builds the half of parity
 // h (walk step i takes chain h + 2 bitrev3(i), a binary counter merges each finished subtree into its left neighbour)
 // and the lo kernel adds the two halves, the last add of the tree. A chain accumulates its chunks in m order with
-// mma_chunk, as a warp of the window kernel does (an empty chain is +0, as there). 2 x 6 x 4 = 48 CTAs for 256 rows.
+// mma_chunk, as a warp of the window kernel does (an empty chain is +0, as there). 2 x 6 x 4 = 48 CTAs for 256 rows,
+// 72 for 384 (the 74 SMs of a CMP 170HX).
 constexpr int kDnRows = 128, kDnCols = 64, kDnWarps = 8, kDnThreads = kDnWarps * 32;
 constexpr int kDnBStride = 144;   // bytes per staged xg row of 64 values (+16: no bank conflicts)
 template <bool E4>
@@ -630,8 +651,10 @@ __global__ void __launch_bounds__(256) lo_kernel(const Read a, const int base, c
 // order from 0, so the sums and mixed have the same bits. One wave: 47 CTAs of 11 warps cover the 512 quads. Per
 // tile, lo rows, the CTA's R' values (44 d of each stream) and the scales are staged by cp.async (2 stages), so the
 // epilogue (four sigmoids per mixed value) reads shared memory only.
-constexpr int kUpWarps = 11, kUpThreads = kUpWarps * 32, kUpCols = 32;
-constexpr int kUpCtas = (kWidth / 16 + kUpWarps - 1) / kUpWarps;   // 47
+// GA100 (74 SMs): 7 warps, 74 CTAs, and every CTA twice, each taking every second tile (grid y): two fit an SM side by side and hide
+// each other's loads. Tiles are independent (other rows), so the bits stay.
+constexpr int kUpWarps = FP4_SM80 ? 7 : 11, kUpTurns = FP4_SM80 ? 2 : 1, kUpThreads = kUpWarps * 32, kUpCols = 32;
+constexpr int kUpCtas = (kWidth / 16 + kUpWarps - 1) / kUpWarps;   // 47; GA100 74
 constexpr int kUpD = 4 * kUpWarps;                                  // d values per CTA
 constexpr int kUpLoStride = kRank * 2 + 16;                         // 528 bytes per staged lo row (no bank conflicts)
 constexpr int kUpRStride = 4 * kUpD + 4;                            // words per staged row of R' (4 streams; 2 rows = 8 banks)
@@ -641,7 +664,8 @@ constexpr int kUpS = kUpLo + kUpR;                                  // scales [3
 constexpr int kUpY = kUpS + kUpCols * 16;                           // fold: y [32][44] f32, then w_in [32][4]
 constexpr int kUpW = kUpY + kUpCols * kUpD * 4;
 constexpr int kUpStage = kUpW + kUpCols * 16;
-constexpr int kUpSmem = 2 * kUpStage;                               // 93,184 B
+constexpr int kUpSmem = 2 * kUpStage;                               // 93,184 B; GA100 72,704
+static_assert(!FP4_SM80 || 2 * kUpSmem <= 160 * 1024, "two CTAs fit an SM");
 // prompt_r16 (Read::R16): R' staged as BF16 in the same region, row stride kUpR16Stride words; stream c's 44 d at
 // bytes 88 c .. 88 c + 87 of the row (8-byte aligned: the cp.async pieces are 8 bytes, 4 d); rows 2 apart lie 24
 // banks apart. A warp's own 4 d are one 8-byte piece per stream: words 22 c + 2 warp + {0, 1}.
@@ -724,6 +748,8 @@ __global__ void __launch_bounds__(kUpThreads, 1) up_kernel(const Read a, const i
         if (warp == kUpWarps - 1)
             prefetch_rows(a, pf0 + pfn * tile, min(pf0 + pfn * (tile + 1), pf1), blockIdx.x * 32 + lane, gridDim.x * 32);
     };
+    const int turns = kUpTurns == 1 ? 1 : gridDim.y;
+    auto stage_at = [&](int tile) { return (kUpTurns == 1 ? tile : tile / kUpTurns) & 1; };
     const uint16_t* lo = reinterpret_cast<const uint16_t*>(ws + kCwLo);
     const float* scale = reinterpret_cast<const float*>(ws + kCwScale);
     const int ntile = (live + kUpCols - 1) / kUpCols;
@@ -733,7 +759,7 @@ __global__ void __launch_bounds__(kUpThreads, 1) up_kernel(const Read a, const i
     const bool fold = !F && a.src == Source::kFold;   // hc2 (F): prep stored R'
     auto load = [&](int tile) {
         if (tile < ntile) {
-            uint8_t* sb = su + (tile & 1) * kUpStage;
+            uint8_t* sb = su + stage_at(tile) * kUpStage;
             for (int e = tid; e < kUpCols * 32; e += kUpThreads) {
                 const int row = e >> 5, seg = e & 31;
                 cp_async16(sb + row * kUpLoStride + 16 * seg, lo + (size_t)min(kUpCols * tile + row, live - 1) * kRank + 8 * seg);
@@ -762,20 +788,21 @@ __global__ void __launch_bounds__(kUpThreads, 1) up_kernel(const Read a, const i
         }
         cp_async_commit();
     };
-    load(0);
+    const int first = kUpTurns == 1 ? 0 : blockIdx.y;
+    load(first);
     const int dl = 4 * warp + (g & 3);   // d inside the CTA's range
-    for (int tile = 0; tile < ntile; ++tile) {
+    for (int tile = first; tile < ntile; tile += turns) {
         cp_async_wait_group<0>();
         CT(2);
         __syncthreads();   // tile's stage is in for every thread; the other stage (tile - 1) is free
         CT(3);
-        load(tile + 1);
+        load(tile + turns);
         prefetch_next(tile);
         CT(4);
-        const uint8_t* sb = su + (tile & 1) * kUpStage;
+        const uint8_t* sb = su + stage_at(tile) * kUpStage;
         const float* ss = reinterpret_cast<const float*>(sb + kUpS);
         if (fold) {
-            uint8_t* sbw = su + (tile & 1) * kUpStage;
+            uint8_t* sbw = su + stage_at(tile) * kUpStage;
             for (int e = tid; e < kUpCols * 4 * rch; e += kUpThreads) {
                 const int rc = e / rch, ch = e - rc * rch, row = rc >> 2, c = rc & 3, jl = kUpCols * tile + row;
                 const float4 y = *reinterpret_cast<const float4*>(sbw + kUpY + (row * kUpD + 4 * ch) * 4);
@@ -858,11 +885,11 @@ __global__ void __launch_bounds__(kUpThreads, 1) up_kernel(const Read a, const i
         // + 2, 3 in stream 1's, the bf16 pairs in stream 2's, the f16 pairs in stream 3's.
         CT(8);
         __syncwarp();
-        uint32_t* sw = reinterpret_cast<uint32_t*>(su + (tile & 1) * kUpStage + kUpLo);
-        constexpr int kSw = R16 ? kUpR16Stride : kUpRStride;
+        uint32_t* sw = reinterpret_cast<uint32_t*>(su + stage_at(tile) * kUpStage + kUpLo);
+        constexpr int kSw = R16 ? kUpR16Stride : kUpRStride, kPc = kUpD / 2;   // words of a stream's BF16 piece: 22, GA100 14
         int ew;
         if constexpr (R16)
-            ew = g < 4 ? 22 * (g >> 1) + 2 * warp + (g & 1) : 22 * (2 + (g & 1)) + 2 * warp + ((g >> 1) & 1);
+            ew = g < 4 ? kPc * (g >> 1) + 2 * warp + (g & 1) : kPc * (2 + (g & 1)) + 2 * warp + ((g >> 1) & 1);
         else
             ew = g < 4 ? dl : kUpD + 4 * warp + ((g >> 1) & 1) + 2 * (g & 1);
 #pragma unroll
@@ -880,11 +907,11 @@ __global__ void __launch_bounds__(kUpThreads, 1) up_kernel(const Read a, const i
                 if constexpr (R16) {
                     if (a.mixed) {
                         const uint2 f01 = *reinterpret_cast<const uint2*>(srow + 2 * qd);
-                        const uint2 f23 = *reinterpret_cast<const uint2*>(srow + 22 + 2 * qd);
+                        const uint2 f23 = *reinterpret_cast<const uint2*>(srow + kPc + 2 * qd);
                         *reinterpret_cast<uint4*>(a.mixed + o) = make_uint4(f01.x, f01.y, f23.x, f23.y);
                     }
-                    if (a.mixed_bf16) *reinterpret_cast<uint2*>(a.mixed_bf16 + o) = *reinterpret_cast<const uint2*>(srow + 44 + 2 * qd);
-                    if (a.mixed_f16) *reinterpret_cast<uint2*>(a.mixed_f16 + o) = *reinterpret_cast<const uint2*>(srow + 66 + 2 * qd);
+                    if (a.mixed_bf16) *reinterpret_cast<uint2*>(a.mixed_bf16 + o) = *reinterpret_cast<const uint2*>(srow + 2 * kPc + 2 * qd);
+                    if (a.mixed_f16) *reinterpret_cast<uint2*>(a.mixed_f16 + o) = *reinterpret_cast<const uint2*>(srow + 3 * kPc + 2 * qd);
                 } else {
                     if (a.mixed) *reinterpret_cast<float4*>(a.mixed + o) = *reinterpret_cast<const float4*>(srow + 4 * qd);
                     if (a.mixed_bf16)
@@ -901,7 +928,7 @@ __global__ void __launch_bounds__(kUpThreads, 1) up_kernel(const Read a, const i
 
 }  // namespace
 
-cudaError_t setup_chunk() {
+cudaError_t HC_NAME(setup_chunk)() {
     cudaError_t e;
     using UpK = void (*)(Read, int, int);
     const UpK ups[] = {up_kernel<false, false>, up_kernel<true, false>,   up_kernel<false, true>,
@@ -913,18 +940,9 @@ cudaError_t setup_chunk() {
     return cudaFuncSetAttribute(down_kernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, Dn<true>::kSmem);
 }
 
-}  // namespace fp4::hc::detail
+size_t HC_NAME(chunk_bytes)() { return kCwBytes; }
 
-namespace fp4::hc {
-
-size_t chunk_workspace_bytes(int) { return detail::kCwBytes; }
-namespace detail {
-size_t chunk_timer_offset() { return kCwBytes > kCwTimer ? kCwTimer : 0; }
-}  // namespace detail
-
-cudaError_t read_chunk(const Read& r, int ncap, cudaStream_t stream, bool pdl) {
-    using namespace detail;
-    if (ncap < 1) return cudaErrorInvalidValue;
+cudaError_t HC_NAME(read_chunk)(const Read& r, int ncap, cudaStream_t stream, bool pdl) {
     // prompt_r16 (Read::R16): BF16 streams in prep and up; down and lo never touch R (their prefetch takes R16's bytes)
     const bool e4 = r.m.fmt == WFmt::kE4m3;
     auto prep = r.R16 ? (e4 ? prep_kernel<true, true> : prep_kernel<false, true>)
@@ -946,9 +964,61 @@ cudaError_t read_chunk(const Read& r, int ncap, cudaStream_t stream, bool pdl) {
                         stream, pdl, r, base, ncap)) != cudaSuccess)
             return e;
         if ((e = launch(HC_FMT(r, lo_kernel), dim3(n), 256, 0, stream, pdl, r, base, ncap)) != cudaSuccess) return e;
-        if ((e = launch(up, dim3(kUpCtas), kUpThreads, kUpSmem, stream, pdl, r, base, ncap)) != cudaSuccess) return e;
+        if ((e = launch(up, dim3(kUpCtas, kUpTurns), kUpThreads, kUpSmem, stream, pdl, r, base, ncap)) != cudaSuccess) return e;
     }
     return cudaSuccess;
 }
 
+#ifdef HC_MAIN
+size_t chunk_timer_offset() { return kCwBytes > kCwTimer ? kCwTimer : 0; }
+
+#if FP4_SM80
+cudaError_t setup_chunk384();
+cudaError_t setup_chunk768();
+size_t chunk_bytes384();
+size_t chunk_bytes768();
+cudaError_t read_chunk384(const Read& r, int ncap, cudaStream_t stream, bool pdl);
+cudaError_t read_chunk768(const Read& r, int ncap, cudaStream_t stream, bool pdl);
+
+// NIBBLER_HC_SUB=256|384|768: rows per sub-chunk, the same bits. 384 fills 72 of a CMP 170HX's 74 SMs in the down kernel (256: 48).
+int chunk_sub() {
+    static const int sub = [] {
+        const char* e = std::getenv("NIBBLER_HC_SUB");
+        const int v = e ? std::atoi(e) : 384;
+        return v == 256 || v == 768 ? v : 384;
+    }();
+    return sub;
+}
+#endif
+
+cudaError_t setup_chunk() {
+#if FP4_SM80
+    cudaError_t e;
+    if ((e = setup_chunk384()) != cudaSuccess || (e = setup_chunk768()) != cudaSuccess) return e;
+#endif
+    return setup_chunk256();
+}
+#endif
+
+}  // namespace fp4::hc::detail
+
+#ifdef HC_MAIN
+namespace fp4::hc {
+
+size_t chunk_workspace_bytes(int) {
+#if FP4_SM80
+    if (const int s = detail::chunk_sub(); s != 256) return s == 384 ? detail::chunk_bytes384() : detail::chunk_bytes768();
+#endif
+    return detail::chunk_bytes256();
+}
+
+cudaError_t read_chunk(const Read& r, int ncap, cudaStream_t stream, bool pdl) {
+    if (ncap < 1) return cudaErrorInvalidValue;
+#if FP4_SM80
+    if (const int s = detail::chunk_sub(); s != 256) return (s == 384 ? detail::read_chunk384 : detail::read_chunk768)(r, ncap, stream, pdl);
+#endif
+    return detail::read_chunk256(r, ncap, stream, pdl);
+}
+
 }  // namespace fp4::hc
+#endif

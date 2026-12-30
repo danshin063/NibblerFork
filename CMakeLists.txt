@@ -1,13 +1,40 @@
 cmake_minimum_required(VERSION 3.28)
 
-# One GPU: the N1X (compute capability 12.1). The 'a' target unlocks the FP4 block-scaled tensor-core instructions.
-set(CMAKE_CUDA_ARCHITECTURES "121a-real" CACHE STRING "CUDA architecture" FORCE)
+# NIBBLER_GPU: the one GPU this build is for. Only its code is compiled (#if FP4_SM80 in the sources), so a program holds
+# nothing of the other target.
+#   cmp170hx  the CMP 170HX (GA100, compute capability 8.0); src/gpu/sm80.cuh lists what the kernels do without
+#   spark     RTX Spark, DGX Spark, N1X laptops (compute capability 12.1); the 'a' unlocks the FP4 tensor-core instructions
+cmake_host_system_information(RESULT nibbler_host QUERY OS_PLATFORM)
+if(nibbler_host MATCHES "^(x86_64|AMD64)$")
+    set(NIBBLER_GPU "cmp170hx" CACHE STRING "the GPU to build for: cmp170hx or spark")
+else()
+    set(NIBBLER_GPU "spark" CACHE STRING "the GPU to build for: cmp170hx or spark")
+endif()
+if(NIBBLER_GPU STREQUAL "cmp170hx")
+    set(CMAKE_CUDA_ARCHITECTURES "80-real" CACHE STRING "CUDA architecture" FORCE)
+    set(nibbler_sm80 1)
+elseif(NIBBLER_GPU STREQUAL "spark")
+    set(CMAKE_CUDA_ARCHITECTURES "121a-real" CACHE STRING "CUDA architecture" FORCE)
+    set(nibbler_sm80 0)
+else()
+    message(FATAL_ERROR "NIBBLER_GPU: '${NIBBLER_GPU}' (cmp170hx, spark)")
+endif()
 set(CMAKE_CUDA_RUNTIME_LIBRARY Static)
 # The C and C++ runtime linked in too (/MT, also for CUDA's host code): the programs need no Visual C++
 # Redistributable on another laptop, only Windows' own DLLs.
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
 project(nibbler LANGUAGES CXX CUDA)
+# NIBBLER_MODEL: the one model this build is for (src/model/dims.h).
+set(NIBBLER_MODEL "qwen4" CACHE STRING "the model to build for: qwen4 or flash-next")
+if(NIBBLER_MODEL STREQUAL "qwen4")
+    set(nibbler_flash_next 0)
+elseif(NIBBLER_MODEL STREQUAL "flash-next")
+    set(nibbler_flash_next 1)
+else()
+    message(FATAL_ERROR "NIBBLER_MODEL: '${NIBBLER_MODEL}' (qwen4, flash-next)")
+endif()
+add_compile_definitions(FP4_SM80=${nibbler_sm80} FP4_FLASH_NEXT=${nibbler_flash_next})
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -26,19 +53,25 @@ add_compile_options(
 add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
 add_link_options(/LTCG /OPT:REF /OPT:ICF /INCREMENTAL:NO)
 else()
-# Linux, for the DGX Spark (GB10: the N1X's GPU and cores under Linux), built by build.sh with GCC 14 on aarch64.
+# Linux, on x86-64 (the CMP 170HX's host) or aarch64 (the DGX Spark), built by build.sh with GCC 14.
 # The same intent as the MSVC flags: full optimisation, no RTTI, unused code dropped at link time.
 # -fsigned-char: char is signed with MSVC on Arm64 and unsigned with GCC on aarch64; the sources were written and
 # measured with the signed one (comparisons of bytes, the tokenizer, the JSON scanner), so Linux gets the same.
-# NIBBLER_MCPU: the cores to compile for. "native" is right when the machine that builds is the one that runs, and
-# when a laptop with the N1X builds for the DGX Spark (the same cores).
-set(NIBBLER_MCPU "native" CACHE STRING "GCC -mcpu value for the host code")
+# NIBBLER_MARCH: the processor to compile for. x86-64-v2 runs on every x86-64 since 2009 and has the byte shuffles that
+# src/json/vec16.h wants; -DNIBBLER_MARCH=native when the machine that builds is the one that runs.
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
+    set(NIBBLER_MARCH "x86-64-v2" CACHE STRING "GCC -march value for the host code")
+    set(nibbler_cpu "-march=${NIBBLER_MARCH}")
+else()
+    set(NIBBLER_MCPU "native" CACHE STRING "GCC -mcpu value for the host code")
+    set(nibbler_cpu "-mcpu=${NIBBLER_MCPU}")
+endif()
 # No source is a C++ module: without this CMake has GCC scan every file for modules before it compiles one.
 set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
 # NIBBLER_OPT: the optimisation level, a variable so that another one can be measured against it.
 set(NIBBLER_OPT "-O2" CACHE STRING "GCC optimisation level for the host code")
 add_compile_options(
-    $<$<COMPILE_LANGUAGE:CXX>:${NIBBLER_OPT}> $<$<COMPILE_LANGUAGE:CXX>:-mcpu=${NIBBLER_MCPU}>
+    $<$<COMPILE_LANGUAGE:CXX>:${NIBBLER_OPT}> $<$<COMPILE_LANGUAGE:CXX>:${nibbler_cpu}>
     $<$<COMPILE_LANGUAGE:CXX>:-fno-rtti> $<$<COMPILE_LANGUAGE:CXX>:-fsigned-char>
     # GCC fuses a*b+c into one fma unless told not to (its default for C++ is -ffp-contract=fast); MSVC does not.
     # Host arithmetic must round as it does on Windows: kern_qsa_tests failed 6 of 134 checks against its host
@@ -68,6 +101,14 @@ if(NIBBLER_RELEASE)
 else()
     add_compile_options($<$<COMPILE_LANGUAGE:CUDA>:-O3> $<$<COMPILE_LANGUAGE:CUDA>:-lineinfo>)
 endif()
+# NIBBLER_SPLIT_COMPILE: threads nvcc optimises one source with (--split-compile; build.sh sets it). Only for the sources
+# that take minutes and end up alone at the end of a build. (nvcc's --threads only runs several architectures at once.)
+set(NIBBLER_SPLIT_COMPILE "1" CACHE STRING "threads per large CUDA source; 1: off")
+function(nibbler_large_cuda_sources)
+    if(NIBBLER_SPLIT_COMPILE GREATER 1)
+        set_property(SOURCE ${ARGN} APPEND PROPERTY COMPILE_OPTIONS "--split-compile=${NIBBLER_SPLIT_COMPILE}")
+    endif()
+endfunction()
 # Exact arithmetic (design A1): no contraction of a*b+c into one rounding unless the code asks for fmaf.
 add_compile_options($<$<COMPILE_LANGUAGE:CUDA>:--fmad=false>)
 

@@ -8,6 +8,8 @@
 #include <cuda_fp16.h>
 
 #include <algorithm>
+#include <utility>
+#include <vector>
 
 namespace fp4::kern {
 namespace {
@@ -93,6 +95,11 @@ cudaError_t go_nt(const ProdMatrix& m, const void* x, int ldx, float* y, int ldy
     }
 }
 
+#if FP4_SM80
+// The staged NVFP4 product of 16..32 rows (chains spread over a CTA cluster, the partial sums through distributed
+// shared memory) needs compute capability 9.0: here every call of up to 32 rows runs the loop of prod_core.cuh, whose
+// bits the staged kernel had.
+#else
 // ------------------------------------------------------- NVFP4, 1..32 rows, the activations staged once per CTA
 // The bits of run<kNVFP4> (prod_core.cuh), the data moved differently. There a CTA holds the C chain warps of one
 // tile, and every 16-row tile reads all n activation rows over the whole K from L1/L2 again: at 32 rows 4 KB of
@@ -227,15 +234,14 @@ __global__ void __launch_bounds__(32 * kW, 2) kernel(const Args a, const int ncl
             if (!has) return;
             const uint8_t* xs = sm + st * 128;
             const uint32_t s4 = comp<jj>(u[4]);
-            const uint32_t c01 = ptx::e4m3x2_to_f16x2(s4), c23 = ptx::e4m3x2_to_f16x2(s4 >> 16);
+            uint32_t c01, c23;
+            ptx::scales4(s4, c01, c23);
             const uint32_t sc[4] = {__byte_perm(c01, 0, 0x1010), __byte_perm(c23, 0, 0x1010),
                                     __byte_perm(c01, 0, 0x3232), __byte_perm(c23, 0, 0x3232)};
             const uint32_t wv[4] = {u[jj].x, u[jj].y, u[jj].z, u[jj].w};
             uint32_t h[4][4];
 #pragma unroll
-            for (int r = 0; r < 4; ++r)
-#pragma unroll
-                for (int p = 0; p < 4; ++p) h[r][p] = ptx::hmul2(ptx::e2m1x2_to_f16x2(wv[r] >> (8 * p)), sc[r]);
+            for (int r = 0; r < 4; ++r) ptx::weights8(wv[r], sc[r], h[r]);
 #pragma unroll
             for (int nt = 0; nt < NT; ++nt) {
                 if (nt > 0 && 8 * nt >= n) break;
@@ -375,6 +381,7 @@ cudaError_t run(const ProdMatrix& m, const uint16_t* x, int ldx, float* y, int l
 }
 
 }  // namespace stg
+#endif
 
 bool valid(const ProdMatrix& m) {
     if (m.M <= 0 || m.K <= 0 || !m.w) return false;
@@ -446,7 +453,9 @@ struct DenseTileG : DenseTile<FMT> {
     __device__ void gate_exit() const { gate.exit(); }
 };
 
+#if !FP4_SM80
 constexpr int kSMs = 48;
+#endif
 
 template <int FMT, int C, int WM, int WN, int MI, int NI, int ST>
 cudaError_t gated_tiles(const ProdMatrix& m, const uint16_t* x, int ldx, float* y, int ldy, int ncap, const int* n_live,
@@ -477,7 +486,11 @@ cudaError_t dense_tiles(const ProdMatrix& m, const uint16_t* x, int ldx, float* 
     const int gm = std::max(1, std::min(mt, static_cast<int>(6.0e6 / panel)));
     DenseTile<FMT> p{static_cast<const uint8_t*>(m.w), static_cast<const uint8_t*>(m.s), m.scale2, m.M, m.K, x, ldx, y,
                      ldy, n_live, ncap, G::M16, G::BN, mt, gm};
+#if FP4_SM80
+    return tilecore::launch<G>(p, m.K, std::min(mt * ntn, gpu::sm_count()), st, pdl);
+#else
     return tilecore::launch<G>(p, m.K, std::min(mt * ntn, kSMs), st, pdl);
+#endif
 }
 
 template <int FMT, int C, int WM, int WN, int MI, int NI, int ST>
@@ -489,7 +502,11 @@ cudaError_t dense_tiles_x(const ProdMatrix& m, const uint16_t* x, int ldx, float
     const int gm = std::max(1, std::min(mt, static_cast<int>(6.0e6 / panel)));
     DenseTile<FMT> p{static_cast<const uint8_t*>(m.w), static_cast<const uint8_t*>(m.s), m.scale2, m.M, m.K, x, ldx, y,
                      ldy, n_live, ncap, G::M16, G::BN, mt, gm};
+#if FP4_SM80
+    return tilecore::launch<G>(p, m.K, std::min(mt * ntn, gpu::sm_count()), st, pdl);
+#else
     return tilecore::launch<G>(p, m.K, std::min(mt * ntn, kSMs), st, pdl);
+#endif
 }
 
 template <int FMT, int C>
@@ -593,7 +610,97 @@ int prod_chains(WFmt fmt, int M, int K, int per_call) {
     return c;
 }
 
+namespace {
+struct Tuned {
+    WFmt fmt;
+    int M, K, chains, nt;
+    ProdLaunch L;
+};
+std::vector<Tuned> g_tuned;   // prod_tune
+
+struct Event {
+    cudaEvent_t e = nullptr;
+    ~Event() {
+        if (e) cudaEventDestroy(e);
+    }
+};
+}  // namespace
+
+void prod_untune() { g_tuned.clear(); }
+
+int prod_shapes(const ProdMatrix& m, int ncap, ProdLaunch* out, int most) {
+    if (!valid(m) || m.fmt != WFmt::bf16 || ncap < 1 || ncap > kMaxRows) return 0;
+#if FP4_SM80
+    const int sms = gpu::sm_count();
+#else
+    const int sms = kSMs;
+#endif
+    const int S = m.K / 64 / m.chains, tiles = (m.M + 15) / 16;
+    int n = 0;
+    for (int G = 2; G >= 1; --G)
+        for (int groups = 1; S % G == 0 && groups * m.chains <= kMaxWarps; groups *= 2)
+            for (int sm = 1; sm <= 2; ++sm)
+                for (const int per : {0, 1, 2, 3, 4, 6, 8}) {   // CTAs per SM that take all tiles in turn; 0 = one tile per group
+                    if (per * sms >= (tiles + groups - 1) / groups || (sm == 1 && per > 1)) continue;
+                    if (n < most) out[n] = ProdLaunch{groups, per * sms, G, sm, -1}, ++n;
+                }
+    return n;
+}
+
+cudaError_t prod_tune(const ProdMatrix* m, int count, XFmt xf, const void* x, int ldx, float* y, int ldy, int ncap, cudaStream_t stream,
+                      ProdTuned* tuned) {
+    if (!m || count < 1 || !tuned) return cudaErrorInvalidValue;
+    for (int i = 1; i < count; ++i)
+        if (m[i].fmt != m[0].fmt || m[i].M != m[0].M || m[i].K != m[0].K || m[i].chains != m[0].chains) return cudaErrorInvalidValue;
+    ProdLaunch shapes[128];
+    const int n = prod_shapes(m[0], ncap, shapes, 128);
+    if (!n) return cudaErrorInvalidValue;
+    Event a, b;
+    if (const cudaError_t e = cudaEventCreate(&a.e); e != cudaSuccess) return e;
+    if (const cudaError_t e = cudaEventCreate(&b.e); e != cudaSuccess) return e;
+    int next = 0;
+    // us per launch: the least of `tries` runs of `reps` launches
+    auto time = [&](const ProdLaunch& L, int reps, int tries, double* us) -> cudaError_t {
+        *us = 1e30;
+        for (int t = 0; t < tries; ++t) {
+            if (const cudaError_t e = cudaEventRecord(a.e, stream); e != cudaSuccess) return e;
+            for (int i = 0; i < reps; ++i, next = (next + 1) % count)
+                if (const cudaError_t e = prod(m[next], xf, x, ldx, y, ldy, ncap, nullptr, stream, true, L); e != cudaSuccess) return e;
+            if (const cudaError_t e = cudaEventRecord(b.e, stream); e != cudaSuccess) return e;
+            if (const cudaError_t e = cudaEventSynchronize(b.e); e != cudaSuccess) return e;
+            float ms = 0;
+            if (const cudaError_t e = cudaEventElapsedTime(&ms, a.e, b.e); e != cudaSuccess) return e;
+            *us = std::min(*us, ms * 1e3 / reps);
+        }
+        return cudaSuccess;
+    };
+    const ProdLaunch old = prod_default_launch(m[0], ncap);
+    double warm = 0;
+    if (const cudaError_t e = time(old, 24, 2, &warm); e != cudaSuccess) return e;
+    std::vector<std::pair<double, int>> t(static_cast<size_t>(n));   // all once, then the best six again
+    for (int i = 0; i < n; ++i) {
+        t[static_cast<size_t>(i)].second = i;
+        if (const cudaError_t e = time(shapes[i], 12, 2, &t[static_cast<size_t>(i)].first); e != cudaSuccess) return e;
+    }
+    std::sort(t.begin(), t.end());
+    t.resize(std::min<size_t>(t.size(), 6));
+    for (auto& [us, i] : t)
+        if (const cudaError_t e = time(shapes[i], 36, 4, &us); e != cudaSuccess) return e;
+    std::sort(t.begin(), t.end());
+    *tuned = ProdTuned{};
+    if (const cudaError_t e = time(old, 36, 4, &tuned->before_us); e != cudaSuccess) return e;
+    tuned->after_us = tuned->before_us, tuned->launch = old;
+    if (t[0].first > 0.98 * tuned->before_us) return cudaSuccess;
+    tuned->after_us = t[0].first, tuned->launch = shapes[t[0].second];
+    const int nt = (ncap + 7) / 8;
+    std::erase_if(g_tuned, [&](const Tuned& g) { return g.fmt == m[0].fmt && g.M == m[0].M && g.K == m[0].K && g.chains == m[0].chains && g.nt == nt; });
+    g_tuned.push_back({m[0].fmt, m[0].M, m[0].K, m[0].chains, nt, tuned->launch});
+    return cudaSuccess;
+}
+
 ProdLaunch prod_default_launch(const ProdMatrix& m, int ncap) {
+    for (const Tuned& t : g_tuned)
+        if (t.fmt == m.fmt && t.M == m.M && t.K == m.K && t.chains == m.chains && t.nt == (ncap + 7) / 8) return t.L;
     // From the sweeps (README "Speed"): one tile per group and a grid of all tiles is within noise of the best
     // shape up to 8 rows; above, more groups per CTA share the activations in L1 (8192x2048 f32, n = 32: 69 -> 85 %).
     ProdLaunch L;
@@ -610,9 +717,13 @@ ProdLaunch prod_default_launch(const ProdMatrix& m, int ncap) {
     const bool big = m.fmt == WFmt::bf16 && static_cast<long long>(m.M) * m.K * 2 > (4ll << 20);
     L.sm = big ? 1 : 2;
     if (!big && ncap > 16) L.groups = 1;
+#if FP4_SM80
+    L.staged = -1;
+#else
     // NVFP4 from 16 rows: the activations staged once per CTA (stg above; 16-bit rows only, prod() keeps the loop for
     // f32 rows). Matrices below 2,048 rows (k_proj, v_proj, the index q/k: 32-40 tiles) are faster on the loop.
     L.staged = m.fmt == WFmt::nvfp4 && ncap >= 16 && m.M >= 2048 && stg::fits(m, ncap) ? 1 : -1;
+#endif
     return L;
 }
 
@@ -629,8 +740,10 @@ cudaError_t prod(const ProdMatrix& m, XFmt xf, const void* x, int ldx, float* y,
     const bool gok = m.fmt == WFmt::bf16 ? (L.G == 1 || L.G == 2) : (L.G == 4 || L.G == 8);
     if (!gok || S % L.G || L.groups < 1 || m.chains * L.groups > kMaxWarps) return cudaErrorInvalidValue;
     if (L.staged > 0 && (m.fmt != WFmt::nvfp4 || xf != XFmt::x16)) return cudaErrorInvalidValue;
+#if !FP4_SM80
     if (L.staged > 0 && stg::fits(m, ncap))
         return stg::run(m, static_cast<const uint16_t*>(x), ldx, y, ldy, ncap, n_live, stream, pdl, L.ctas);
+#endif
     if (m.fmt == WFmt::bf16)
         return xf == XFmt::f32 ? go_nt<kBF16, float>(m, x, ldx, y, ldy, ncap, n_live, stream, pdl, L)
                                : go_nt<kBF16, uint16_t>(m, x, ldx, y, ldy, ncap, n_live, stream, pdl, L);

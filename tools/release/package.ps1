@@ -54,8 +54,8 @@ $Private = '(?i:' + ($words -join '|') + ')'
 # Public names that hold a private word: the GitHub and Hugging Face accounts of the public repositories.
 # Ignored by the scan, in exactly this spelling.
 $PublicNames = @('HelgeMagnusKeck', 'HelgeKeck')
-# The one private line that belongs in the package: the copyright line of LICENSE.
-$Allowed = @{ 'LICENSE' = (@(Get-Content -LiteralPath (Join-Path $Repo 'LICENSE') | Where-Object { $_ -like 'Copyright*' }) | Select-Object -First 1) }
+# The private lines that belong in the package: the copyright lines of LICENSE.
+$Allowed = @{ 'LICENSE' = (@(Get-Content -LiteralPath (Join-Path $Repo 'LICENSE') | Where-Object { $_ -like 'Copyright*' })) }
 # repo path -> name at the top of the package
 $Payload = [ordered]@{
     'installer\Install Nibbler.cmd' = 'Install Nibbler.cmd'; 'installer\Uninstall Nibbler.cmd' = 'Uninstall Nibbler.cmd'
@@ -279,7 +279,7 @@ foreach ($f in Get-ChildItem -LiteralPath $stage -Recurse -File | Where-Object {
         $n++
         $l = $line
         foreach ($p in $PublicNames) { $l = $l.Replace($p, '<public>') }
-        if ($l -match $Private -and -not ($Allowed.ContainsKey($f.Name) -and $line.Trim() -eq $Allowed[$f.Name])) {
+        if ($l -match $Private -and -not ($Allowed.ContainsKey($f.Name) -and $Allowed[$f.Name] -contains $line.Trim())) {
             $found += ('{0}:{1}: {2}' -f $f.FullName.Substring($stage.Length + 1), $n, $line.Trim())
         }
     }

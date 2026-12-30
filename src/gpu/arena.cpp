@@ -8,6 +8,7 @@
 
 #ifndef _WIN32
 #include "src/gpu/device_linux.h"
+#include "src/sys/hugepages.h"
 #endif
 
 namespace fp4::gpu {
@@ -72,8 +73,17 @@ Result<std::unique_ptr<Arena>> Arena::create(size_t device_capacity) {
 }
 
 Arena::~Arena() {
-    for (const Allocation& x : allocations_)
-        if (!x.device) cudaFreeHost(x.ptr);
+    for (const Allocation& x : allocations_) {
+        if (x.device) continue;
+#ifndef _WIN32
+        if (x.registered) {
+            cudaHostUnregister(x.ptr);
+            sys::unmap({x.ptr, x.registered, 0});
+            continue;
+        }
+#endif
+        cudaFreeHost(x.ptr);
+    }
     if (base_) cudaFree(base_);
 }
 
@@ -104,6 +114,30 @@ Result<HostSpan> Arena::mapped(size_t bytes, std::string_view tag) {
     std::lock_guard lock(mutex_);
     allocations_.push_back({std::string(tag), false, host, bytes});
     return HostSpan{host, dev, bytes};
+}
+
+Result<HostSpan> Arena::mapped_huge(size_t bytes, std::string_view tag) {
+#if !defined(_WIN32) && FP4_SM80
+    if (bytes >= sys::kHugePage) {
+        const sys::Pages p = sys::map_pages(bytes);
+        if (p.at) {
+            cudaError_t e = cudaHostRegister(p.at, p.bytes, cudaHostRegisterMapped | cudaHostRegisterPortable);
+            const bool pinned = e == cudaSuccess;
+            void* dev = nullptr;
+            if (pinned) e = cudaHostGetDevicePointer(&dev, p.at, 0);
+            if (e == cudaSuccess) {
+                std::fprintf(stderr, "%.*s: %.2f of %.2f GiB in pages of 2 MiB\n", static_cast<int>(tag.size()), tag.data(), p.in_huge / kGiB, p.bytes / kGiB);
+                std::lock_guard lock(mutex_);
+                allocations_.push_back({std::string(tag), false, p.at, bytes, p.bytes});
+                return HostSpan{p.at, dev, bytes};
+            }
+            std::fprintf(stderr, "%.*s: pages of 4 KiB, cudaHostRegister says: %s\n", static_cast<int>(tag.size()), tag.data(), cudaGetErrorString(e));
+            if (pinned) cudaHostUnregister(p.at);
+            sys::unmap(p);
+        }
+    }
+#endif
+    return mapped(bytes, tag);
 }
 
 size_t Arena::mapped_total() const {
@@ -170,7 +204,11 @@ Result<Placement> Arena::verify(uint64_t tolerance) const {
         "block)\n",
         p.device_bytes / kGiB, p.mapped_bytes / kGiB,
         pool->unified ? "unified memory: one pool, no share to spill out of"
+#if FP4_SM80
+                      : "a discrete card: cudaMalloc fails rather than spill",
+#else
                       : "not unified, /dev/dxg: the Windows share and a spill out of it cannot be seen from Linux",
+#endif
         p.share_bytes / kGiB, p.adapter_dedicated / kGiB,
         (static_cast<double>(p.adapter_dedicated) - static_cast<double>(pool_used_before_)) / kGiB);
     return p;

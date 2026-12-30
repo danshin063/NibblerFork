@@ -2,7 +2,7 @@
 // GPU share, taken first and handed out by a bump pointer, and pinned mapped Windows RAM (cudaHostAlloc Mapped) for
 // what the GPU gathers rows from (n-gram table, embedding, codebooks) and for mailboxes. verify() reads Windows'
 // counters to prove that the block landed in the share: past the share cudaMalloc silently spills (lab/memory 1).
-// Never cudaHostRegister, never managed memory (lab/memory 2).
+// Never cudaHostRegister (but see mapped_huge), never managed memory (lab/memory 2).
 // Linux has no share and no counters that say where a block lies: the block and the mapped memory are allocated
 // the same way, create() checks the room in the memory the GPU allocates from (gpu.h, DeviceInfo), and verify()
 // says that the placement was not checked (Placement::checked).
@@ -38,6 +38,7 @@ struct Allocation {
     bool device = false;   // false: mapped host
     void* ptr = nullptr;
     size_t bytes = 0;
+    size_t registered = 0;   // mapped_huge: the bytes mapped for it (0: cudaHostAlloc's)
 };
 
 // What verify() found.
@@ -74,6 +75,10 @@ public:
     // A new pinned mapped allocation (cudaHostAlloc Mapped | Portable). Thread-safe: the loader allocates the
     // 19 GiB n-gram table on a helper thread while it reads.
     Result<HostSpan> mapped(size_t bytes, std::string_view tag);
+
+    // The same in pages of 2 MiB, for memory the processor reads by the gigabyte: mmap + cudaHostRegister, on Linux with a discrete card
+    // (FP4_SM80; the lab's measurements against cudaHostRegister were made with unified memory). Where that fails, mapped().
+    Result<HostSpan> mapped_huge(size_t bytes, std::string_view tag);
 
     // Compares Windows' counters with what was allocated: dedicated must have grown by the device block
     // (+- tolerance), shared by no more than the mapped allocations (+ tolerance).

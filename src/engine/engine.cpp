@@ -64,11 +64,19 @@ engine::CoreOptions core_options(const Settings& s) {
     if (s.prompt_k4x2 >= 0) o.prompt_k4x2 = s.prompt_k4x2;   // else NIBBLER_PROMPT_K4X2 (on by default)
     if (s.prompt_a16) o.prompt_a16 = 1;     // else -1: NIBBLER_PROMPT_A16 decides (off by default)
     if (s.copy_wide >= 0) o.wide = s.copy_wide;   // else -1: NIBBLER_COPY_WIDE decides (off by default)
+#if FP4_SM80 && !FP4_FLASH_NEXT
+    // On the CMP 170HX on by default: edits 633 -> 773 tok/s, code the same, the same tokens (engine_wide_tests; report 20261223-162047)
+    else if (const char* e = std::getenv("NIBBLER_COPY_WIDE"); !(e && *e)) o.wide = 128;
+#endif
+#if FP4_FLASH_NEXT
+    o.experts_card = s.experts_card;
+    o.small_kv = s.small_kv;
+#endif
     if (s.host_cache_gib >= 0) o.host_cache_gib = s.host_cache_gib;   // else NIBBLER_HOST_CACHE_GIB (off)
     if (s.qsa_key16) o.qsa_key16 = 1;     // else -1: NIBBLER_QSA_KEY16 decides (off by default)
     if (s.tables_gpu) o.tables_gpu = 1;   // else -1: NIBBLER_TABLES_GPU decides (off by default)
     if (s.prompt_k8_min >= 0) o.prompt_k8_min = s.prompt_k8_min;   // else NIBBLER_PROMPT_K8_MIN / 4,096
-    // stage-2 groups: the gated set (core.h kStageServe; NIBBLER_KV8 adds or drops kv8) unless NIBBLER_STAGE2 /
+    // stage-2 groups: the gated set (core.h kStageServe; none on the CMP 170HX, core.cpp serve_stage2; NIBBLER_KV8 adds or drops kv8) unless NIBBLER_STAGE2 /
     // NIBBLER_STAGE choose
     o.stage2 = (std::getenv("NIBBLER_STAGE2") || std::getenv("NIBBLER_STAGE"))
                    ? -1
@@ -310,6 +318,7 @@ private:
         batch_ = std::make_unique<engine::Batch>(*core_, cache_.get(), bc);
         batch_->set_routes(&routes_);
         trace_.open();
+        publish();   // before anyone is told: the server reads n_ctx from status() at once, and with 0 there it refused every request until a restart
         ready.set_value(std::string());
         for (;;) {
             std::vector<std::shared_ptr<Request>> fresh;
@@ -361,6 +370,11 @@ private:
         // the server samples with speculative sampling (design A14, the user's choice 2026-12-08: about +7 % in think
         // mode, a seed no longer repeats the text); NIBBLER_SPEC=match brings back seed-exact output
         cfg.spec = std::getenv("NIBBLER_SPEC") ? -1 : 1;
+        // NIBBLER_DRAFTS=off|dflash|lookup (measurement only: tools/compare.py, what each saving is worth): which drafts a
+        // round may carry; unset or anything else: both. Greedy answers are the same tokens in every form
+        static const std::string_view drafts = [] { const char* e = std::getenv("NIBBLER_DRAFTS"); return std::string_view(e ? e : ""); }();
+        if (drafts == "off" || drafts == "dflash") cfg.draft = false;
+        if (drafts == "off" || drafts == "lookup") cfg.dflash = false;
         b.want_info = r->top_logprobs >= 0;
         b.route_tag = r->id;
         b.salt = r->salt;

@@ -18,8 +18,16 @@ namespace fp4::model {
 
 // A models root: qwen4-nvfp4\ (the checkpoint), dflash2\ (the DFlash 2 drafter) and w4\dense-nvfp4.safetensors (our
 // dense_w4 side file). The side file needs a folder of its own: the loader reads every *.safetensors of a folder.
+#if FP4_FLASH_NEXT
+inline constexpr const char* kRootModel = "qwen3.8-flash-next-nvfp4";
+#else
 inline constexpr const char* kRootModel = "qwen4-nvfp4";
+#endif
+#if FP4_FLASH_NEXT
+inline constexpr const char* kRootDrafter = "dflash2-flash-next";   // tools/flash-next.sh drafter; without it: MTP drafts
+#else
 inline constexpr const char* kRootDrafter = "dflash2";
+#endif
 inline constexpr const char* kRootW4Dir = "w4";
 inline constexpr const char* kW4Name = "dense-nvfp4.safetensors";
 // The checkpoint's shards are model-00001-of-NNNNN.safetensors .. model-NNNNN-of-NNNNN.safetensors: 11 in RadixArk's
@@ -135,7 +143,11 @@ inline std::string missing_model_file(const ModelPaths& p, bool weights, bool dr
                                                shards);
     const char* kMainHolds = main_holds.c_str();
     static constexpr const char* kDrafterHolds = "config.json and model.safetensors";
+#if FP4_FLASH_NEXT   // the same vocabulary as Qwen4's; NVIDIA's copy has no tiktoken.model, Qwen4's serves (src/text/tokenizer.cpp)
+    for (const char* name : {"tokenizer_config.json"})
+#else
     for (const char* name : {"tiktoken.model", "tokenizer_config.json"})
+#endif
         if (auto s = check(p.model_dir, name, "checkpoint", kMainHolds, p.model_flag, "--model-dir"); !s.empty()) return s;
     if (!weights) return {};
     if (auto s = check(p.model_dir, "config.json", "checkpoint", kMainHolds, p.model_flag, "--model-dir"); !s.empty())
@@ -144,6 +156,11 @@ inline std::string missing_model_file(const ModelPaths& p, bool weights, bool dr
         const std::string name = std::format("model-{:05}-of-{:05}.safetensors", k, shards);
         if (auto s = check(p.model_dir, name, "checkpoint", kMainHolds, p.model_flag, "--model-dir"); !s.empty()) return s;
     }
+#if FP4_FLASH_NEXT
+    const char* const which = std::getenv("NIBBLER_FLASH_DRAFTER");
+    // needed only if asked for by name; else the checkpoint's own MTP block drafts without it (src/engine/core.cpp, configure)
+    drafter = drafter && (which && *which ? std::string_view(which) == "dflash2" : p.drafter_flag);
+#endif
     if (drafter)
         for (const char* name : {"config.json", "model.safetensors"})
             if (auto s = check(p.drafter_dir, name, "drafter", kDrafterHolds, p.drafter_flag, "--drafter-dir"); !s.empty())

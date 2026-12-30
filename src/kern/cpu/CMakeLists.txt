@@ -1,0 +1,18 @@
+# fp4_kern_cpu: the experts in RAM computed by the CPU (cpupool.h), without CUDA. cpuexpert.cpp once per instruction set; the
+# program picks at start. -O3 and fused a*b+c only there: its sums are not those of the card anyway (cpuexpert.h).
+add_library(fp4_kern_cpu STATIC cpupool.cpp cpupool.h cpuexpert.h)
+set(nibbler_isas base)
+if(NOT MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
+    list(APPEND nibbler_isas avx2 avx512)
+endif()
+foreach(isa ${nibbler_isas})
+    add_library(fp4_cpuexpert_${isa} OBJECT cpuexpert.cpp)
+    target_compile_definitions(fp4_cpuexpert_${isa} PRIVATE NIBBLER_CPU_ISA=${isa})
+    target_compile_options(fp4_cpuexpert_${isa} PRIVATE -O3 -ffp-contract=fast)
+    if(isa STREQUAL avx2)
+        target_compile_options(fp4_cpuexpert_${isa} PRIVATE -march=x86-64-v3)
+    elseif(isa STREQUAL avx512)
+        target_compile_options(fp4_cpuexpert_${isa} PRIVATE -march=x86-64-v4)
+    endif()
+    target_sources(fp4_kern_cpu PRIVATE $<TARGET_OBJECTS:fp4_cpuexpert_${isa}>)
+endforeach()

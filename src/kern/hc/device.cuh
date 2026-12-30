@@ -8,12 +8,21 @@
 
 #include <cstdint>
 
+#if FP4_SM80
+#include "src/gpu/sm80.cuh"
+
+#endif
 namespace fp4::kdev {
 
 // PDL: trigger first (lets the next kernel launch its CTAs), wait before the first read of earlier kernels' output.
 // Both are no-ops without the launch attribute.
+#if FP4_SM80
+__device__ __forceinline__ void pdl_trigger() { asm volatile("" ::: "memory"); }
+__device__ __forceinline__ void pdl_wait() { asm volatile("" ::: "memory"); }
+#else
 __device__ __forceinline__ void pdl_trigger() { asm volatile("griddepcontrol.launch_dependents;" ::: "memory"); }
 __device__ __forceinline__ void pdl_wait() { asm volatile("griddepcontrol.wait;" ::: "memory"); }
+#endif
 
 // Grid barrier for a grid whose CTAs are all resident (checked at setup). One 32-bit word, never reset: CTA 0 adds
 // 2^31 - (n - 1), every other CTA 1, so one barrier adds exactly 2^31 and flips the top bit (the scheme of
@@ -80,6 +89,14 @@ __device__ __forceinline__ uint4 ldw_hint(const void* p, uint64_t pol) {
     return r;
 }
 
+#if FP4_SM80
+// L2 prefetch: a hint only, and 8.0 has no bulk prefetch, so nothing is done (the loads that follow go to memory).
+__device__ __forceinline__ void prefetch_l2(const void* p, uint32_t bytes) {
+    (void)p, (void)bytes;
+}
+
+__device__ __forceinline__ uint32_t smem_addr(const void* p) { return (uint32_t)__cvta_generic_to_shared(p); }
+#else
 // Asks the TMA unit to bring `bytes` (multiple of 16, 16-byte aligned) into L2. Fire and forget: the SM's own
 // request queue stays free for the loads the kernel waits on.
 __device__ __forceinline__ void prefetch_l2(const void* p, uint32_t bytes) {
@@ -129,6 +146,7 @@ __device__ __forceinline__ void fence_async_shared() { asm volatile("fence.proxy
 // The same for every state space: global data written by other CTAs (seen through a grid barrier) before a TMA
 // reads it.
 __device__ __forceinline__ void fence_async() { asm volatile("fence.proxy.async;" ::: "memory"); }
+#endif
 
 // Barrier of the first `n` threads of a CTA (named barrier 1): kernels with a producer warp beside n compute threads.
 template <int N>

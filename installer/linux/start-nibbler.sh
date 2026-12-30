@@ -12,7 +12,8 @@
 #   start-nibbler.sh --fake          tests only: the fake engine (no GPU, no weights; it still reads the tokenizer)
 #   start-nibbler.sh -- <options>    more options for nibbler itself, after those from the settings ("bin/nibbler
 #                                    --help" lists them); not with --service, which starts with settings.json alone
-# settings.json keys, the same as on Windows: port, ctx, slots, listen, apiKey, kvGib, w4File, modelDir (the folder
+# settings.json keys, the same as on Windows: port, ctx, slots, listen, apiKey, kvGib, w4File, modelsDir (the folder
+# of all model files when it is not models/ next to this script: --models), modelDir (the folder
 # that holds the checkpoint's files when they are not in models/qwen4-nvfp4: --model-dir), promptK8 ("on"/"off":
 # NIBBLER_PROMPT_K8), alias, images (false: --no-vision), imageMaxPixels, imageCacheMib, imageFetch (false:
 # --no-image-fetch), thinkingLoop, answerRoom, lateSystemAsUser, allowedHosts and trustedOrigins (lists), buildInfo,
@@ -59,7 +60,11 @@ if os.path.exists(path):
     except Exception as e:
         out('error', 'settings.json is not valid JSON: %s' % e); sys.exit(0)
 notes = []
-models = os.path.join(here, 'models')
+models = str(s.get('modelsDir') or '') or os.path.join(here, 'models')
+if s.get('modelsDir') and not os.path.isdir(models):
+    out('error', 'The models folder %s was not found.\nConnect its drive, or choose the folder again: the installer with '
+        '--models-dir <folder>.' % models)
+    sys.exit(0)
 port = int(port_opt) if port_opt else (number(s.get('port'), int) or 8085)
 ctx = number(s.get('ctx'), int) or 196608
 slots = number(s.get('slots'), int) or 8

@@ -248,6 +248,13 @@ Tried and not kept (same bits in each; plain graph, no prefetch rows unless note
   and lo inside down were measured slower before (above). The sub-chunk's DRAM floor is about 20 MB (~75 us); the
   four kernels now take ~127 us.
 
+### GA100: the kernels cut for 74 SMs (2026-12-26)
+
+The grids above are for 48 SMs. On a CMP 170HX a sub-chunk has 384 rows (`chunk384.cu`: down 2 x 6 x 6 = 72 CTAs), and up has 7 warps
+per CTA, 74 CTAs, each twice: the two take the even and the odd tiles, so that one computes while the other waits for its loads. A
+row's bits do not depend on the sub-chunk or the tile it is in (`kern_hc_tests`). `NIBBLER_HC_SUB=256|768` picks another size. Only
+Qwen4 uses these kernels; Flash-Next reads through `flash.cu`.
+
 ## Correctness (tests/kern/hc, `kern_hc_tests`)
 
 Real weights of layers 0, 5 and the final mixer, embedding rows from the checkpoint; fixture `gen_hc.py`

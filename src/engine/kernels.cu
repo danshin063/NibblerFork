@@ -9,39 +9,40 @@
 #include "src/kern/draft/draft.h"
 #include "src/kern/qsa/qsa.h"
 #include "src/load/fragment.h"
+#include "src/model/dims.h"
 
 namespace fp4::engine {
 namespace {
 
-constexpr int kH = 2048, kI = 512;
-constexpr size_t kSrcCode = 3ull * kI * kH / 2, kSrcScale = 3ull * kI * kH / 16;      // loader strides
+constexpr int kH = dims::kHidden, kI = dims::kInner;
+constexpr size_t kSrcCode = 3ull * kI * kH / 2, kSrcScale = 2ull * kI * kH / 16 + load::frag_scale_bytes(kH, kI);   // loader strides
 constexpr size_t kGuCode = 2ull * kI * kH / 2, kGuScale = 2ull * kI * kH / 16;         // moe strides
-constexpr size_t kDnCode = 1ull * kI * kH / 2, kDnScale = 1ull * kI * kH / 16;
+constexpr size_t kDnCode = 1ull * kI * kH / 2, kDnScale = load::frag_scale_bytes(kH, kI);
 
-// Fused row rf of the interleaved gate+up matrix comes from stacked row (gate rows 0..511, up rows 512..1023).
+// Fused row rf of the interleaved gate+up matrix comes from stacked row (gate rows 0 .. kI - 1, up rows kI .. 2 kI - 1).
 __device__ __forceinline__ uint32_t stacked_row(uint32_t rf) {
     const uint32_t i = rf >> 4, j = rf & 15;
-    return j < 8 ? 8 * i + j : 512 + 8 * i + (j - 8);
+    return j < 8 ? 8 * i + j : kI + 8 * i + (j - 8);
 }
 
-// One thread per 4-byte code word of a fused gate+up matrix: 1024 rows x 256 words per expert.
+// One thread per 4-byte code word of a fused gate+up matrix: 2 kI rows x kH / 8 words per expert.
 __global__ void gu_codes_kernel(const uint8_t* src, uint8_t* dst, int experts) {
     const size_t t = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
-    const size_t per = 1024ull * 256;
+    const size_t per = 2ull * kI * (kH / 8);
     if (t >= per * experts) return;
     const uint32_t e = static_cast<uint32_t>(t / per), w = static_cast<uint32_t>(t % per);
-    const uint32_t rf = w >> 8, cb = (w & 255) * 4;
+    const uint32_t rf = w / (kH / 8u), cb = w % (kH / 8u) * 4;
     const uint32_t v = *reinterpret_cast<const uint32_t*>(src + e * kSrcCode + load::frag_code_word(stacked_row(rf), cb, kH));
     *reinterpret_cast<uint32_t*>(dst + e * kGuCode + load::frag_code_word(rf, cb, kH)) = v;
 }
 
-// One thread per scale byte of a fused gate+up matrix: 1024 rows x 128 blocks per expert.
+// One thread per scale byte of a fused gate+up matrix: 2 kI rows x kH / 16 blocks per expert.
 __global__ void gu_scales_kernel(const uint8_t* src, uint8_t* dst, int experts) {
     const size_t t = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
-    const size_t per = 1024ull * 128;
+    const size_t per = 2ull * kI * (kH / 16);
     if (t >= per * experts) return;
     const uint32_t e = static_cast<uint32_t>(t / per), w = static_cast<uint32_t>(t % per);
-    const uint32_t rf = w >> 7, blk = w & 127;
+    const uint32_t rf = w / (kH / 16u), blk = w % (kH / 16u);
     dst[e * kGuScale + load::frag_scale_byte(rf, blk, kH)] = src[e * kSrcScale + load::frag_scale_byte(stacked_row(rf), blk, kH)];
 }
 
@@ -68,7 +69,7 @@ __global__ void copy_kernel(const int32_t* src, int32_t* dst, int words) {
 
 // One CTA per source row, 256 threads x 8 floats. T = float: copied; T = uint16_t: rounded to f16 (RN).
 template <class T>
-__global__ void __launch_bounds__(256) tap_rows_kernel(const float* src, T* dst, int ldd, const int32_t* nrows,
+__global__ void __launch_bounds__(kH / 8) tap_rows_kernel(const float* src, T* dst, int ldd, const int32_t* nrows,
                                                        int ncap, const int32_t* row_off, int dst_rows) {
     gpu::pdl_trigger();
     gpu::pdl_wait();
@@ -76,7 +77,7 @@ __global__ void __launch_bounds__(256) tap_rows_kernel(const float* src, T* dst,
     if (r >= (nrows ? min(ncap, *nrows) : ncap)) return;
     const int d = r + (row_off ? *row_off : 0);
     if (d < 0 || d >= dst_rows) return;
-    const float4* s = reinterpret_cast<const float4*>(src + static_cast<size_t>(r) * 2048) + 2 * threadIdx.x;
+    const float4* s = reinterpret_cast<const float4*>(src + static_cast<size_t>(r) * kH) + 2 * threadIdx.x;
     if constexpr (sizeof(T) == 4) {
         float4* o = reinterpret_cast<float4*>(dst + static_cast<size_t>(d) * ldd) + 2 * threadIdx.x;
         o[0] = s[0];
@@ -90,6 +91,36 @@ __global__ void __launch_bounds__(256) tap_rows_kernel(const float* src, T* dst,
             make_uint4(h2(a.x, a.y), h2(a.z, a.w), h2(b.x, b.y), h2(b.z, b.w));
     }
 }
+
+#if FP4_FLASH_NEXT
+// The mean of a row's 4 hyper-connection streams [4][kH], as f16 (a stream value beyond f16's range is cut to its end) or f32.
+template <class T>
+__global__ void __launch_bounds__(kH / 8) tap_mean_kernel(const float* R, T* dst, int ldd, const int32_t* nrows, int ncap,
+                                                          const int32_t* row_off, int dst_rows) {
+    gpu::pdl_trigger();
+    gpu::pdl_wait();
+    const int r = blockIdx.x;
+    if (r >= (nrows ? min(ncap, *nrows) : ncap)) return;
+    const int d = r + (row_off ? *row_off : 0);
+    if (d < 0 || d >= dst_rows) return;
+    float m[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) m[j] = 0.f;
+#pragma unroll
+    for (int c = 0; c < 4; ++c) {
+        const float4* s = reinterpret_cast<const float4*>(R + (static_cast<size_t>(r) * 4 + c) * kH) + 2 * threadIdx.x;
+        const float4 a = s[0], b = s[1];
+        m[0] += a.x, m[1] += a.y, m[2] += a.z, m[3] += a.w, m[4] += b.x, m[5] += b.y, m[6] += b.z, m[7] += b.w;
+    }
+    T* o = dst + static_cast<size_t>(d) * ldd + 8 * threadIdx.x;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const float v = 0.25f * m[j];
+        if constexpr (sizeof(T) == 4) o[j] = v;
+        else o[j] = __half_as_ushort(__float2half_rn(fminf(fmaxf(v, -65504.f), 65504.f)));
+    }
+}
+#endif
 
 // ------------------------------------------------------------------------------------------------ accept
 
@@ -392,7 +423,7 @@ cudaError_t relayout_experts(uint8_t* codes, uint8_t* scales, int experts, uint8
     cudaError_t e;
     if ((e = cudaMemcpyAsync(tc, codes, code_bytes, cudaMemcpyDeviceToDevice, s)) != cudaSuccess) return e;
     if ((e = cudaMemcpyAsync(ts, scales, scale_bytes, cudaMemcpyDeviceToDevice, s)) != cudaSuccess) return e;
-    const size_t nc = 1024ull * 256 * experts, ns = 1024ull * 128 * experts;
+    const size_t nc = 2ull * kI * (kH / 8) * experts, ns = 2ull * kI * (kH / 16) * experts;
     gu_codes_kernel<<<static_cast<unsigned>((nc + 255) / 256), 256, 0, s>>>(tc, codes, experts);
     gu_scales_kernel<<<static_cast<unsigned>((ns + 255) / 256), 256, 0, s>>>(ts, scales, experts);
     if ((e = cudaGetLastError()) != cudaSuccess) return e;
@@ -405,13 +436,13 @@ cudaError_t relayout_experts(uint8_t* codes, uint8_t* scales, int experts, uint8
 }
 
 cudaError_t interleave_shared(uint16_t* gate_up, uint8_t* tmp, cudaStream_t s) {
-    constexpr size_t row = kH * 2, half = 512 * row;
+    constexpr size_t row = kH * 2, half = kI * row;
     cudaError_t e;
     if ((e = cudaMemcpyAsync(tmp, gate_up, 2 * half, cudaMemcpyDeviceToDevice, s)) != cudaSuccess) return e;
     uint8_t* d = reinterpret_cast<uint8_t*>(gate_up);
-    // 64 groups: 8 gate rows, then 8 up rows
-    if ((e = cudaMemcpy2DAsync(d, 16 * row, tmp, 8 * row, 8 * row, 64, cudaMemcpyDeviceToDevice, s)) != cudaSuccess) return e;
-    return cudaMemcpy2DAsync(d + 8 * row, 16 * row, tmp + half, 8 * row, 8 * row, 64, cudaMemcpyDeviceToDevice, s);
+    // kI / 8 groups: 8 gate rows, then 8 up rows
+    if ((e = cudaMemcpy2DAsync(d, 16 * row, tmp, 8 * row, 8 * row, kI / 8, cudaMemcpyDeviceToDevice, s)) != cudaSuccess) return e;
+    return cudaMemcpy2DAsync(d + 8 * row, 16 * row, tmp + half, 8 * row, 8 * row, kI / 8, cudaMemcpyDeviceToDevice, s);
 }
 
 cudaError_t tap(TapPiece a, TapPiece b, TapPiece c, cudaStream_t s) {
@@ -427,14 +458,23 @@ cudaError_t copy_words(const int32_t* src, int32_t* dst, int words, cudaStream_t
 cudaError_t tap_rows(const float* src, float* dst, int ldd, const int32_t* nrows, int ncap, const int32_t* row_off,
                      int dst_rows, cudaStream_t s) {
     if (ncap < 1 || ldd % 4) return cudaErrorInvalidValue;
-    return gpu::launch_pdl(tap_rows_kernel<float>, dim3(ncap), dim3(256), 0, s, src, dst, ldd, nrows, ncap, row_off, dst_rows);
+    return gpu::launch_pdl(tap_rows_kernel<float>, dim3(ncap), dim3(kH / 8), 0, s, src, dst, ldd, nrows, ncap, row_off, dst_rows);
 }
 cudaError_t tap_rows(const float* src, uint16_t* dst, int ldd, const int32_t* nrows, int ncap, const int32_t* row_off,
                      int dst_rows, cudaStream_t s) {
     if (ncap < 1 || ldd % 8) return cudaErrorInvalidValue;
-    return gpu::launch_pdl(tap_rows_kernel<uint16_t>, dim3(ncap), dim3(256), 0, s, src, dst, ldd, nrows, ncap, row_off,
+    return gpu::launch_pdl(tap_rows_kernel<uint16_t>, dim3(ncap), dim3(kH / 8), 0, s, src, dst, ldd, nrows, ncap, row_off,
                            dst_rows);
 }
+
+#if FP4_FLASH_NEXT
+cudaError_t tap_mean(const float* R, void* dst, bool f16, int ldd, const int32_t* nrows, int ncap, const int32_t* row_off, int dst_rows,
+                     cudaStream_t s) {
+    if (ncap < 1 || ldd % 8) return cudaErrorInvalidValue;
+    if (f16) return gpu::launch_pdl(tap_mean_kernel<uint16_t>, dim3(ncap), dim3(kH / 8), 0, s, R, static_cast<uint16_t*>(dst), ldd, nrows, ncap, row_off, dst_rows);
+    return gpu::launch_pdl(tap_mean_kernel<float>, dim3(ncap), dim3(kH / 8), 0, s, R, static_cast<float*>(dst), ldd, nrows, ncap, row_off, dst_rows);
+}
+#endif
 
 namespace {
 // snapshot_tail: CTA = layer, thread = index key dimension. Same selection as qsa's commit for a read ending at p, and
@@ -460,7 +500,7 @@ __global__ void __launch_bounds__(qsa::kIdxDim) snapshot_tail_kernel(const int32
 
 cudaError_t snapshot_tail(const int32_t* snap, const int32_t* pos0, const int32_t* state, const float* tail,
                           const float* rwin, size_t rwin_stride, float* dst, cudaStream_t s) {
-    return gpu::launch_pdl(snapshot_tail_kernel, dim3(qsa::kLayers), dim3(qsa::kIdxDim), 0, s, snap, pos0, state, tail,
+    return gpu::launch_pdl(snapshot_tail_kernel, dim3(qsa::kPoolLayers), dim3(qsa::kIdxDim), 0, s, snap, pos0, state, tail,
                            rwin, rwin_stride, dst);
 }
 

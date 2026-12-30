@@ -52,8 +52,29 @@ inline void sleep_ms(unsigned ms) noexcept {
 }
 // Gives the rest of the time slice away (SwitchToThread).
 inline void yield_thread() noexcept { sched_yield(); }
-// The spin-wait hint (YieldProcessor). On these cores `yield` is a no-op that still tells the core it is spinning.
-inline void cpu_pause() noexcept { __asm__ __volatile__("yield"); }
+// The spin-wait hint (YieldProcessor).
+inline void cpu_pause() noexcept {
+#ifdef __x86_64__
+    __builtin_ia32_pause();
+#else
+    __asm__ __volatile__("yield");
+#endif
+}
+
+// A new thread takes over the affinity of the one that starts it, and the engine starts its helpers from the launch thread, which is
+// pinned to one core (gpu::pin_launch_thread). A helper calls this first: it may run where the process may (the mask of the main
+// thread; every CPU when that one is pinned too).
+inline cpu_set_t process_cpus() noexcept {
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    if (sched_getaffinity(getpid(), sizeof set, &set) != 0 || CPU_COUNT(&set) < 2)
+        for (int c = 0; c < CPU_SETSIZE; ++c) CPU_SET(c, &set);   // (the kernel keeps those that exist and are allowed)
+    return set;
+}
+inline void run_anywhere() noexcept {
+    const cpu_set_t set = process_cpus();
+    (void)sched_setaffinity(0, sizeof set, &set);
+}
 
 // Names the calling thread for debuggers and top -H. Linux keeps 15 bytes.
 inline void name_thread(const char* name) noexcept {

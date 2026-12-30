@@ -47,6 +47,13 @@ cudaError_t tap_rows(const float* src, float* dst, int ldd, const int32_t* nrows
 cudaError_t tap_rows(const float* src, uint16_t* dst, int ldd, const int32_t* nrows, int ncap, const int32_t* row_off,
                      int dst_rows, cudaStream_t s);
 
+#if FP4_FLASH_NEXT
+// Qwen3.8-Flash-Next's taps: the mean of row r's 4 streams (R [rows][4][kH] f32) after a finished layer, with the targets of tap_rows,
+// to f16 (f16) or f32.
+cudaError_t tap_mean(const float* R, void* dst, bool f16, int ldd, const int32_t* nrows, int ncap, const int32_t* row_off, int dst_rows,
+                     cudaStream_t s);
+#endif
+
 // A conversation snapshot inside a prompt chunk (README "Snapshot inside the chunk"): the TAIL a read that ended at
 // p = *pos0 + *snap would leave. dst[layer][e] = the chunk's raw index key of position q = 4 floor(p / 4) + e
 // (rwin + layer * rwin_stride, row q - *pos0) for pos0 <= q < p, else the slot's TAIL entry (tail + *state *

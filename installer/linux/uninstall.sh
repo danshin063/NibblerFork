@@ -84,7 +84,7 @@ try:
         if key not in seen and '..' not in key.split('/') and not key.startswith('/'):
             seen.add(key); print(key)
 except Exception: pass
-try: print('modelDir=%s' % (load('settings.json').get('modelDir') or ''))
+try: print('modelDir=%s\nmodelsDir=%s' % (load('settings.json').get('modelDir') or '', load('settings.json').get('modelsDir') or ''))
 except Exception: pass
 PYEOF
 )
@@ -151,10 +151,11 @@ main() {
     fi
 
     # ---- Keep the models? ----------------------------------------------------------------------------------------
-    local files=() model_folder='' line models_dir=$TARGET/models model_bytes=0 remove=0 f
+    local files=() model_folder='' models_outside='' line models_dir=$TARGET/models model_bytes=0 remove=0 f
     while IFS= read -r line; do
         case $line in
             modelDir=*) model_folder=${line#modelDir=} ;;
+            modelsDir=*) models_outside=${line#modelsDir=} ;;
             ?*) files+=("$line") ;;
         esac
     done < <(python3 -I -c "$PY" "$TARGET" 2> /dev/null || true)
@@ -195,6 +196,9 @@ main() {
         say "  removed  the model files ($(gb "$model_bytes"))"
     elif [ "$model_bytes" -gt 0 ]; then
         say "  kept     the model files in $models_dir ($(gb "$model_bytes"))"
+    fi
+    if [ -n "$models_outside" ] && [ -d "$models_outside" ]; then
+        say "  kept     the models folder $models_outside: it is outside the installation; delete it yourself if you no longer need it"
     fi
     if [ -n "$model_folder" ] && [ -d "$model_folder" ]; then
         say "  kept     the model folder $model_folder: it is outside the installation; delete it yourself if you no longer need it"

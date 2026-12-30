@@ -446,6 +446,30 @@ void test_memory_failure() {
 
 }  // namespace
 
+// The CMP 170HX: its own memory (64 GiB, later 80), the tables on the card, a PC with 64 GB of RAM.
+void test_discrete() {
+    std::printf("a discrete card\n");
+    constexpr double kG = 1024.0 * 1024.0 * 1024.0;
+    auto card = [&](double gpu_gib, double ram_free_gib) {
+        SystemMemory m;
+        m.discrete = true;
+        m.share = static_cast<uint64_t>(gpu_gib * kG), m.share_used = static_cast<uint64_t>(0.5 * kG);
+        m.ram_total = static_cast<uint64_t>(62 * kG), m.ram_free = static_cast<uint64_t>(ram_free_gib * kG);
+        return m;
+    };
+    PoolAsk a;
+    a.device_fixed = (22.0 + 20.3 + 4.0) * kG;   // weights, tables, buffers
+    a.page_cost = 5.3e6, a.pinned_buffers = 0.6 * kG, a.snapshot_bytes = 77e6;
+    a.kv_auto_max = kKvAutoMaxDiscreteGiB;
+    const PoolPlan p64 = plan_pool(card(64, 55), a), p80 = plan_pool(card(80, 55), a);
+    expect(p64.ok && p64.kv_gib > 10 && p64.device_bytes < 63.5 * kG, "64 GiB: fits, the pool takes the rest");
+    expect(p80.ok && p80.kv_gib > p64.kv_gib + 12 && p80.device_bytes < 79.5 * kG, "80 GiB: a larger pool");
+    const PoolPlan p40 = plan_pool(card(40, 55), a);
+    expect(!p40.ok && !p40.error.empty() && p40.error.find("NVIDIA app") == std::string::npos, "40 GiB: refused, no share advice");
+    const PoolPlan low = plan_pool(card(64, 0.5), a);
+    expect(!low.ok && low.error.find("RAM") != std::string::npos, "no free RAM: refused");
+}
+
 int main() {
     const auto t0 = std::chrono::steady_clock::now();
     test_this_machine();
@@ -458,6 +482,7 @@ int main() {
     test_advice();
     test_tables_gpu();
     test_unified();
+    test_discrete();
     test_memory_failure();
     const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     std::printf("engine_memplan_tests: %lld checks, %lld failed (%.2f s)\n", g_checks, g_fails, s);

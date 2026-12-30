@@ -13,3 +13,10 @@ target_link_libraries(gpu_basics PRIVATE fp4_load)
 # The read queue alone (no GPU unless --pinned): blocks against the mapped file, the end of a file, the Linux fallbacks.
 add_executable(load_reader reader.cpp common.h)
 target_link_libraries(load_reader PRIVATE fp4_load)
+
+# The layout of the NVFP4 matrices on the host: no GPU, no model files.
+add_executable(fragment_tests fragment_tests.cpp)
+
+# The MTP block's experts, FP8 to NVFP4 (src/load/mtp.h): no GPU, no model files.
+add_executable(mtp_tests mtp_tests.cpp)
+target_link_libraries(mtp_tests PRIVATE fp4_load)

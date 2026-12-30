@@ -9,11 +9,13 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "src/model/dims.h"
+
 namespace fp4::hc {
 
-inline constexpr int kHidden = 2048;   // N: one stream, every block input and output
-inline constexpr int kWidth = 8192;    // 4 streams, flat index c * 2048 + d
-inline constexpr int kRank = 256;
+inline constexpr int kHidden = dims::kHidden;   // N: one stream, every block input and output (the comments give Qwen4's 2048)
+inline constexpr int kWidth = 4 * kHidden;      // 4 streams, flat index c * kHidden + d
+inline constexpr int kRank = dims::kHcRank;
 inline constexpr int kMaxRows = 8;     // rows per read() call (the M1 interface)
 inline constexpr int kMaxWindow = 32;  // rows per read_window() call: the largest decode bucket (design A10)
 inline constexpr int kCtas = 48;       // fixed, one per SM: the reduction order depends on it, never on the rows

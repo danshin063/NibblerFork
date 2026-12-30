@@ -167,6 +167,9 @@ __global__ void __launch_bounds__((BM / WM) * (BN / WN) * 32, 2)
 template <int BM, int BN, int WM, int WN, int STAGES, GemmOut OUT>
 cudaError_t launch(const bf16_t* x, int n, int k, const bf16_t* w, int m, const void* bias, void* y, cudaStream_t s) {
     constexpr int kThreads = (BM / WM) * (BN / WN) * 32, kSmem = STAGES * (BM + BN) * kBK * 2;
+#if FP4_SM80
+    static_assert(kSmem <= 160 * 1024, "compute capability 8.0: the most shared memory of a CTA");
+#endif
     auto* fn = gemm_kernel<BM, BN, WM, WN, STAGES, OUT>;
     static const cudaError_t set = cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem);
     if (set != cudaSuccess) return set;

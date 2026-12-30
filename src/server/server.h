@@ -23,7 +23,7 @@ inline constexpr const char* kVersion = "0.4.5";
 struct ServerConfig {
     std::string address = "127.0.0.1";              // "0.0.0.0" for the LAN
     uint16_t port = 8086;                            // 0: any free port (tests)
-    std::string model_id = "qwen4-35b-a3b-nibbler";
+    std::string model_id = FP4_FLASH_NEXT ? "qwen3.8-flash-next-nibbler" : "qwen4-35b-a3b-nibbler";
     std::string api_key;                             // set: every route but /health needs it
     // llmtop reads /metrics only when build_info starts with "basalt" (S14 question 3).
     std::string build_info = std::string("basalt-compatible nibbler ") + kVersion;

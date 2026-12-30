@@ -47,6 +47,13 @@ constexpr int kHRow = kMoeInner, kHScale = kMoeInner / 32;
 
 // ---- single instructions -------------------------------------------------------------------------------------
 __device__ __forceinline__ uint32_t e4m3x2_from_f16x2(uint32_t v) {   // RN, satfinite; low half -> low byte
+#if FP4_SM80
+    const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&v));
+    return softfp::f32_to_e4m3(f.x) | softfp::f32_to_e4m3(f.y) << 8;
+}
+__device__ __forceinline__ uint32_t e4m3x2_from_f32(float lo, float hi) {   // RN, satfinite; lo -> low byte
+    return softfp::f32_to_e4m3(lo) | softfp::f32_to_e4m3(hi) << 8;
+#else
     uint16_t d;
     asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;" : "=h"(d) : "r"(v));
     return d;
@@ -55,6 +62,7 @@ __device__ __forceinline__ uint32_t e4m3x2_from_f32(float lo, float hi) {   // R
     uint16_t d;
     asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(d) : "f"(hi), "f"(lo));
     return d;
+#endif
 }
 __device__ __forceinline__ uint32_t hmax2(uint32_t a, uint32_t b) {
     uint32_t d;
@@ -71,10 +79,22 @@ __device__ __forceinline__ uint32_t prmt(uint32_t a, uint32_t b, uint32_t s) {
 template <int BA, int BB>
 __device__ __forceinline__ void mma8(float (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0,
                                      uint32_t b1, uint32_t sa, uint32_t sb) {
+#if FP4_SM80
+#if FP4_MX_MMA
     asm("mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X.f32.e4m3.e4m3.f32.ue8m0 "
         "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, %10, {%12, %13}, %11, {%14, %15};"
         : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(sa), "r"(sb), "n"(BA), "n"(0), "n"(BB), "n"(0));
+#else   // never launched: moe.cu refuses MoeLayer::a8 and a4
+    (void)d, (void)a0, (void)a1, (void)a2, (void)a3, (void)b0, (void)b1, (void)sa, (void)sb;
+    __trap();
+#endif
+#else
+    asm("mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X.f32.e4m3.e4m3.f32.ue8m0 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, %10, {%12, %13}, %11, {%14, %15};"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(sa), "r"(sb), "n"(BA), "n"(0), "n"(BB), "n"(0));
+#endif
 }
 
 // ---- the arithmetic's pieces -------------------------------------------------------------------------------------
@@ -256,19 +276,35 @@ constexpr int kA4X = moe_a4_row_bytes(kMoeHidden), kA4H = moe_a4_row_bytes(kMoeI
 // (b0 values 8t.., b1 values 32 + 8t.. of the step; scales sb: lane 4g column g's 4 block bytes). K = 64.
 __device__ __forceinline__ void mma_fp4(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1, uint32_t sa,
                                         uint32_t sb) {
+#if FP4_SM80
+#if FP4_MX_MMA
     asm("mma.sync.aligned.m16n8k64.row.col.kind::mxf4nvf4.block_scale.scale_vec::4X.f32.e2m1.e2m1.f32.ue4m3 "
         "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, %10, {0, 0}, %11, {0, 0};"
         : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(sa), "r"(sb));
+#else   // never launched: moe.cu refuses MoeLayer::a8 and a4
+    (void)d, (void)a, (void)b0, (void)b1, (void)sa, (void)sb;
+    __trap();
+#endif
+#else
+    asm("mma.sync.aligned.m16n8k64.row.col.kind::mxf4nvf4.block_scale.scale_vec::4X.f32.e2m1.e2m1.f32.ue4m3 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, %10, {0, 0}, %11, {0, 0};"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(sa), "r"(sb));
+#endif
 }
 // Four f32 to E2M1 codes in nibbles 0..3 (a0, a1, b0, b1), RN, satfinite.
 __device__ __forceinline__ uint32_t e2m1x4(float a0, float a1, float b0, float b1) {
+#if FP4_SM80
+    return softfp::f32_to_e2m1(a0) | softfp::f32_to_e2m1(a1) << 4 | softfp::f32_to_e2m1(b0) << 8 | softfp::f32_to_e2m1(b1) << 12;
+#else
     uint32_t d;
     asm("{ .reg .b8 x, y; .reg .b16 h; cvt.rn.satfinite.e2m1x2.f32 x, %2, %1; cvt.rn.satfinite.e2m1x2.f32 y, %4, %3; "
         "mov.b16 h, {x, y}; cvt.u32.u16 %0, h; }"
         : "=r"(d)
         : "f"(a0), "f"(a1), "f"(b0), "f"(b1));
     return d;
+#endif
 }
 // The block scale of largest magnitude m: its E4M3 byte, q = k s and inv = RN(1 / q).
 __device__ __forceinline__ uint32_t k4_scale(float m, float s, float r6, float& q, float& inv) {

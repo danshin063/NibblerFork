@@ -66,7 +66,11 @@ int run_copy() {
     std::memset(host, 2, bytes);
     std::memset(host2, 3, bytes);
     cudaStream_t s;
+#if FP4_SM80
+    CK(cudaStreamCreate(&s));   // blocking: waits for the plain cudaMemcpy / cudaMemset calls
+#else
     CK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
+#endif
     cudaEvent_t a, b;
     CK(cudaEventCreate(&a));
     CK(cudaEventCreate(&b));

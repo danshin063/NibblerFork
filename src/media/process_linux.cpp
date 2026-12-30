@@ -26,6 +26,9 @@ extern char** environ;
 
 namespace fp4::media::detail {
 
+// P_PIDFD by value: the kernel has it since 5.4, glibc's headers only since 2.36 (tools/get-gcc.sh builds against 2.34).
+constexpr idtype_t kPidFd = idtype_t(3);
+
 // The shared code keeps paths and arguments as std::wstring (what CreateProcessW wants on Windows); here wchar_t
 // holds one code point and the kernel wants bytes. A file name on Linux may hold bytes that are not UTF-8: each such
 // byte becomes U+DC80..U+DCFF and comes back as the same byte, so narrow(widen(x)) == x for every x.
@@ -229,7 +232,7 @@ Result<ProgramResult> run_program(const std::wstring& exe, const std::vector<std
     Fd pidfd(pidfd_raw);   // readable once the child has ended
     if (launch.error != 0) {
         siginfo_t gone{};
-        while (waitid(P_PIDFD, id_t(pidfd.fd), &gone, WEXITED) != 0 && errno == EINTR) {
+        while (waitid(kPidFd, id_t(pidfd.fd), &gone, WEXITED) != 0 && errno == EINTR) {
         }
         if (launch.error == E2BIG) {
             size_t chars = exe8.size();
@@ -304,7 +307,7 @@ Result<ProgramResult> run_program(const std::wstring& exe, const std::vector<std
     kill(-pid, SIGKILL);
     siginfo_t status{};
     int waited;
-    while ((waited = waitid(P_PIDFD, id_t(pidfd.fd), &status, WEXITED)) != 0 && errno == EINTR) {
+    while ((waited = waitid(kPidFd, id_t(pidfd.fd), &status, WEXITED)) != 0 && errno == EINTR) {
     }
     if (waited == 0) {
         // Ended by us: 1, the code TerminateProcess() gives it on Windows. By another signal: 128 + its number.

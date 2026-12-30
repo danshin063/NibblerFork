@@ -9,18 +9,67 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "src/kern/cpu/cpupool.h"
 #include "src/kern/prod/k8.h"
+#include "src/model/dims.h"
 
 namespace fp4::kern {
 
-inline constexpr int kMoeHidden = 2048, kMoeExperts = 256, kMoeTopK = 8, kMoeInner = 512;
+inline constexpr int kMoeHidden = dims::kHidden, kMoeExperts = dims::kExperts, kMoeTopK = dims::kTopK, kMoeInner = dims::kInner;
 inline constexpr int kMoeMaxRows = 32;
-inline constexpr int kMoeLogitsLd = 264;   // router row: 256 expert logits, then z = wsg . x at index 256
+inline constexpr int kMoeLogitsLd = kMoeExperts + 8;   // router row: the expert logits, then z = wsg . x at index kMoeExperts
 
 // Per-expert sizes of the load-time layouts (README "Layouts"): gate+up fused and row-interleaved, then fragment
 // order; down in fragment order. Experts are contiguous: expert e at base + e * these.
-inline constexpr size_t kMoeGuCodeBytes = 1024ull * 2048 / 2, kMoeGuScaleBytes = 1024ull * 2048 / 16;
-inline constexpr size_t kMoeDnCodeBytes = 2048ull * 512 / 2, kMoeDnScaleBytes = 2048ull * 512 / 16;
+inline constexpr size_t kMoeGuCodeBytes = 2ull * kMoeInner * kMoeHidden / 2, kMoeGuScaleBytes = 2ull * kMoeInner * kMoeHidden / 16;
+inline constexpr size_t kMoeDnCodeBytes = 1ull * kMoeHidden * kMoeInner / 2,
+                        kMoeDnScaleBytes = 1ull * kMoeHidden * ((kMoeInner + 255) / 256 * 256) / 16;   // whole quads (fragment.h)
+static_assert(kMoeHidden % 256 == 0);
+// An expert as one block: gate+up codes, gate+up scales, down codes, down scales (MoeLayer::where).
+inline constexpr size_t kMoeExpertBytes = kMoeGuCodeBytes + kMoeGuScaleBytes + kMoeDnCodeBytes + kMoeDnScaleBytes;
+
+// One expert's number in the route copy (MoeLayer::route): 512 experts do not fit a byte.
+#if FP4_FLASH_NEXT
+using MoeRoute = uint16_t;
+#else
+using MoeRoute = uint8_t;
+#endif
+
+#if FP4_FLASH_NEXT
+// The experts in RAM computed by the CPU (src/kern/cpu/cpupool.h) instead of read over PCIe. moe() only: after the top-k a kernel takes
+// the jobs whose expert is not on the card out of the list, writes them and the rows of x they need into MoeMail (pinned mapped
+// memory) and rings the bell; the card computes the others meanwhile; before the combine a kernel waits for the answer and copies
+// the CPU's y. One mailbox serves all layers: a layer rings only after the one before has its answer. A call without such jobs only
+// runs through two empty kernels.
+struct MoeMailJob {
+    uint64_t block;                 // the expert's device-visible address (MoeLayer::where)
+    float gu_scale2, dn_scale2;
+    int32_t expert, n, first;       // n rows; their answers are y[first .. first + n - 1]
+    int32_t pad;
+    uint16_t pair[32];              // row * kMoeTopK + rank
+};
+struct alignas(64) MoeMail {
+    alignas(64) uint32_t ask;       // the card writes: the number of the request, after everything below it is written
+    uint32_t jobs, pairs, rows;     // rows: bit r = x[r] is there
+    alignas(64) uint32_t answer;    // the CPU writes: the same number, after y
+    alignas(64) uint32_t late;      // the card writes: 1 = an answer did not come in time (the round is worthless)
+    alignas(64) MoeMailJob job[kMoeMaxRows * kMoeTopK];
+    alignas(64) uint16_t x[kMoeMaxRows][kMoeHidden];             // f16
+    alignas(64) float y[kMoeMaxRows * kMoeTopK][kMoeHidden];     // times down's weight_scale_2
+};
+// Device memory beside it, zero at the start
+struct MoeMailState {
+    uint32_t number, waiting;       // the last request; the one the next receive waits for (0: none)
+    int32_t pairs;
+    int32_t pair[kMoeMaxRows * kMoeTopK];
+};
+// The mailbox (its CPU address) and the sizes for a CpuPool
+inline CpuMail moe_cpu_mail(MoeMail* m) {
+    static_assert(sizeof(MoeMailJob) == sizeof(CpuMail::Job) && offsetof(MoeMailJob, pair) == offsetof(CpuMail::Job, pair));
+    return {&m->ask, &m->answer, &m->jobs, &m->pairs, &m->rows, reinterpret_cast<const CpuMail::Job*>(m->job), m->x[0], m->y[0]};
+}
+inline CpuExpertSizes moe_cpu_sizes() { return {kMoeHidden, kMoeInner, kMoeTopK, kMoeMaxRows, kMoeGuCodeBytes, kMoeGuScaleBytes, kMoeDnCodeBytes}; }
+#endif
 
 // One layer's weights on the device.
 struct MoeLayer {
@@ -32,16 +81,33 @@ struct MoeLayer {
     const void* gu_scales = nullptr; // 256 x kMoeGuScaleBytes
     const void* dn_codes = nullptr;  // 256 x kMoeDnCodeBytes: experts.e.down_proj in fragment order
     const void* dn_scales = nullptr; // 256 x kMoeDnScaleBytes
+#if FP4_FLASH_NEXT
+    // The experts as blocks of kMoeExpertBytes; replaces the four pointers above. All on the card: `fixed`, expert e at fixed +
+    // e * kMoeExpertBytes, no table. Only when they do not all fit (src/engine/expertplan.h): `where` [kMoeExperts], the
+    // device-visible address of every expert's block, on the card or in pinned RAM that the GPU reads over PCIe.
+    const uint8_t* fixed = nullptr;
+    const uint64_t* where = nullptr;
+    // moe_prompt() only (nullptr = off): [kMoeExperts] rows that chose each expert in this call, written by the plan kernel (the
+    // engine: pinned mapped host memory, for the experts' moves between card and RAM).
+    int* counts = nullptr;
+    // moe() with `where` only (nullptr = off): experts outside [card_lo, card_hi) go to the CPU, but for the first
+    // mail_pcie percent of a call's (rounded down), which the kernels read over PCIe as without the mailbox.
+    MoeMail* mail = nullptr;             // device address
+    MoeMailState* mail_state = nullptr;  // device memory
+    uint64_t card_lo = 0, card_hi = 0;
+    int mail_pcie = 0;
+    int stages = 0;   // tests only: moe() ends after this many of its launches (router, top-k, shared gate+up, gate+up, down); 0 = all
+#endif
     const float* gu_scale2 = nullptr;// [256] experts.e.gate_proj.weight_scale_2 (== up_proj's, S04 3.2)
     const float* dn_scale2 = nullptr;// [256] experts.e.down_proj.weight_scale_2
     // Debug input (tests/forward ref_match only; nullptr in the engine): [ncap][8] experts in rank order that
     // replace row r's top-8 choice when force[8 r] >= 0. The row's weights are then its own softmax probabilities
     // of these experts, renormalised in rank order (step 4 unchanged). Read after the PDL wait.
     const int* force = nullptr;
-    // The route copy (moe() only; nullptr = off): the top-k kernel also stores row r's 8 experts in rank order as
-    // bytes at route[r * route_ld + 0..7] (the engine: pinned mapped host memory, [rows][40 layers][8], for the
+    // The route copy (nullptr = off; moe() and moe_prompt()): the top-k kernel also stores row r's 8 experts in rank order as
+    // MoeRoute at route[r * route_ld + 0..7] (the engine: pinned mapped host memory, [rows][40 layers][8], for the
     // live model view of GET /api/routes). A store beside idx's: no kernel, no wait, the same bits.
-    uint8_t* route = nullptr;
+    MoeRoute* route = nullptr;
     int route_ld = 0;
     // Stage 2 (design A6, README "Shared expert as K8"): when sh_gu8.w is set, the shared expert runs as K8 (int8
     // rows + f32 row scale, src/kern/prod k8.h): sh_gu8 = the interleaved gate+up [1024][2048], sh_dn8 = down
@@ -168,6 +234,9 @@ struct MoePromptScratch {
     float* a8xs = nullptr;
     int8_t* a8h = nullptr;
     float* a8hs = nullptr;
+    // measurement only (NIBBLER_STAGE_TIMES): called after the kernels of each step were launched
+    cudaError_t (*mark)(void* to, const char* name) = nullptr;
+    void* mark_to = nullptr;
 };
 // yfmt kMoeYf16: y sized as f16 (115.6 KiB per row), for layers that all store y as f16 (moe_prompt refuses a
 // kMoeYf32 layer on such a scratch).

@@ -91,8 +91,13 @@ __device__ __forceinline__ uint32_t e4_scale2(uint32_t x) {
     return h | (h << 16);
 }
 __device__ __forceinline__ uint32_t e4_pair(uint32_t codes2, uint32_t scale2) {
+#if FP4_SM80
+    const uint32_t h = softfp::e4m3x2_to_f16x2(codes2);
+    uint32_t d;
+#else
     uint32_t h, d;
     asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h) : "h"((unsigned short)(codes2 & 0xFFFFu)));
+#endif
     asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(d) : "r"(h), "r"(scale2));
     return d;
 }
@@ -272,16 +277,22 @@ __device__ __forceinline__ float mixed_join(float part, float other) { return __
 
 template <class K, class... A>
 cudaError_t launch(K kernel, dim3 grid, int threads, int smem, cudaStream_t stream, bool pdl, A... args) {
+#if !FP4_SM80
     cudaLaunchAttribute attr[1];
     attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
     attr[0].val.programmaticStreamSerializationAllowed = 1;
+#endif
     cudaLaunchConfig_t cfg{};
     cfg.gridDim = grid;
     cfg.blockDim = dim3(threads);
     cfg.dynamicSmemBytes = smem;
     cfg.stream = stream;
+#if FP4_SM80
+    (void)pdl;   // no programmatic dependent launch on 8.0 (src/gpu/sm80.cuh)
+#else
     cfg.attrs = attr;
     cfg.numAttrs = pdl ? 1 : 0;
+#endif
     return cudaLaunchKernelEx(&cfg, kernel, args...);
 }
 

@@ -157,7 +157,8 @@ struct Bench {
     uint16_t *d_conv, *d_alog, *d_dtb, *d_norm;
     float *d_m, *d_z, *d_b, *d_a;          // real inputs, row t = token t
     float *d_mx, *d_zx, *d_bx, *d_ax;      // a window's inputs (real rows, then rejected rows from other tokens)
-    float *d_state, *d_stage, *d_stage_b, *d_qs, *d_out, *d_out2, *d_odbg;
+    float *d_state, *d_stage, *d_stage_b, *d_qs, *d_out, *d_out2, *d_odbg, *d_orows;
+    bool parts = false;   // chunk_round with Layer::o_rows: the scan in parts (GA100)
     Slot* d_slots;
     static constexpr int kStates = 8, kMaxSlots = 5;
 
@@ -190,12 +191,13 @@ struct Bench {
         d_out = dalloc<float>((size_t)T * kValue);
         d_out2 = dalloc<float>((size_t)T * kValue);
         d_odbg = dalloc<float>((size_t)T * kValue);
+        d_orows = dalloc<float>((size_t)T * kValue);
         d_slots = dalloc<Slot>(kMaxSlots);
     }
     ~Bench() {
         for (void* p : {(void*)d_conv, (void*)d_alog, (void*)d_dtb, (void*)d_norm, (void*)d_m, (void*)d_z, (void*)d_b,
                         (void*)d_a, (void*)d_mx, (void*)d_zx, (void*)d_bx, (void*)d_ax, (void*)d_state,
-                        (void*)d_stage, (void*)d_stage_b, (void*)d_qs, (void*)d_out, (void*)d_out2, (void*)d_odbg,
+                        (void*)d_stage, (void*)d_stage_b, (void*)d_qs, (void*)d_out, (void*)d_out2, (void*)d_odbg, (void*)d_orows,
                         (void*)d_slots})
             cudaFree(p);
         cudaStreamDestroy(st);
@@ -250,6 +252,7 @@ struct Bench {
         L.stage = nullptr;
         L.qs = nullptr;
         L.done = done;
+        if (parts) L.o_rows = d_orows, L.ld_o = kValue;
         CK(chunk(L, st));
         CK(cudaStreamSynchronize(st));
         CK(cudaGetLastError());
@@ -439,8 +442,11 @@ bool check(const Fixture& fx, bool verbose) {
     // 6. The prompt path, chunk() (prep fused, no stage, no qs): (a) the whole sequence in chunks with boundaries at
     // odd places (sizes 1, 2, 1, 7, 1, 28, 17, 39: inside and across tiles, conv history from hist and from the chunk);
     // (b) all T tokens in one chunk with flags 0 (chunk ignores flags); (c) two chunks of different slots in one launch
-    // next to an idle slot. Rows r, o and every state after a chunk bit-identical to single-row decoding.
-    {
+    // next to an idle slot. Rows r, o and every state after a chunk bit-identical to single-row decoding. On GA100 once
+    // more with the scan in parts (Layer::o_rows).
+    for (const bool parts : {false, true}) {
+        if (parts && !FP4_SM80) continue;
+        B.parts = parts;
         const int cuts[] = {0, 1, 3, 4, 11, 12, 40, 57, T};
         B.set_state(1, saved[0]);
         CK(cudaMemset(B.d_out2, 0xff, (size_t)T * RV * 4));
@@ -494,9 +500,9 @@ bool check(const Fixture& fx, bool verbose) {
         for (size_t i = 30 * RV; i < 50 * RV && rest; ++i) rest = std::isnan(o3[i]);
         expect(rest, "layer %d chunk: a row outside the slots was written", fx.layer);
         if (verbose)
-            std::printf("  layer %d: prompt chunks (chunk()): %d chunks of 1..39 rows, one of %d rows, 2 slots + idle in "
+            std::printf("  layer %d: prompt chunks (chunk()%s): %d chunks of 1..39 rows, one of %d rows, 2 slots + idle in "
                         "one launch: r, o and states bit-identical to single-row decoding\n",
-                        fx.layer, nchunks, T);
+                        fx.layer, parts ? ", in parts" : "", nchunks, T);
     }
     // 7. The lazy commit (README "Lazy commit"): window A (buffer 0, keep k1, no commit), window B (buffer 1) replays
     // A's k1 kept rows before its own W2 rows (in place for W2 = 1), then a flush entry (nrows 0) replays B's k2 kept
@@ -826,13 +832,21 @@ __global__ void clock_probe(long long* out) {
     if (threadIdx.x == 0) out[blockIdx.x * 2] = c1 - c0, out[blockIdx.x * 2 + 1] = (long long)(t1 - t0);
 }
 
+#if FP4_SM80
+// FP32 multiply-add rate: 16 independent chains per thread, scalar fma.rn.f32 (the packed fma.rn.f32x2 needs sm_100).
+#else
 // FP32 multiply-add rate: 16 independent chains per thread, scalar fma.rn.f32 or packed fma.rn.f32x2 (2 per instr).
 template <bool PACKED>
+#endif
 __global__ void fma_probe(float* out, int iters, float a) {
     float x[16];
 #pragma unroll
     for (int i = 0; i < 16; ++i) x[i] = threadIdx.x * 1e-3f + i;
     for (int it = 0; it < iters; ++it) {
+#if FP4_SM80
+#pragma unroll
+        for (int i = 0; i < 16; ++i) x[i] = __fmaf_rn(x[i], a, a);
+#else
         if constexpr (PACKED) {
             const unsigned long long av = ((unsigned long long)__float_as_uint(a) << 32) | __float_as_uint(a);
 #pragma unroll
@@ -846,6 +860,7 @@ __global__ void fma_probe(float* out, int iters, float a) {
 #pragma unroll
             for (int i = 0; i < 16; ++i) x[i] = __fmaf_rn(x[i], a, a);
         }
+#endif
     }
     float s = 0;
 #pragma unroll
@@ -885,7 +900,11 @@ void speed(const Fixture& fx, int N, int slots, bool pdl_graph = true) {
     constexpr int NL = 30;
     const int rows = N * slots;
     cudaStream_t st;
+#if FP4_SM80
+    CK(cudaStreamCreate(&st));   // blocking: waits for the plain cudaMemcpy / cudaMemset calls
+#else
     CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+#endif
     uint16_t* d_conv = dalloc<uint16_t>(fx.conv.size());
     uint16_t* d_alog = dalloc<uint16_t>(kHeads);
     uint16_t* d_dtb = dalloc<uint16_t>(kHeads);
@@ -996,7 +1015,11 @@ void speed(const Fixture& fx, int N, int slots, bool pdl_graph = true) {
 void prompt_speed(const Fixture& fx, int C, bool with_wy = true) {
     constexpr int NL = 4;
     cudaStream_t st;
+#if FP4_SM80
+    CK(cudaStreamCreate(&st));   // blocking: waits for the plain cudaMemcpy / cudaMemset calls
+#else
     CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+#endif
     uint16_t* d_conv = dalloc<uint16_t>(fx.conv.size());
     uint16_t* d_alog = dalloc<uint16_t>(kHeads);
     uint16_t* d_dtb = dalloc<uint16_t>(kHeads);
@@ -1049,14 +1072,16 @@ void prompt_speed(const Fixture& fx, int C, bool with_wy = true) {
         L.max_slots = 1;
         return L;
     };
-    // kind: 0 prep + window, 1 chunk, 2 chunk_wy, 3 chunk_wy hi + lo
+    float* d_o = FP4_SM80 ? dalloc<float>((size_t)C * kValue) : nullptr;
+    // kind: 0 prep + window, 1 chunk, 2 chunk_wy, 3 chunk_wy hi + lo, 4 chunk in parts
     auto capture = [&](int kind) {
         cudaGraph_t g;
         cudaGraphExec_t ge;
         CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
         for (int l = 0; l < NL; ++l) {
-            const Layer L = layer(l);
-            if (kind == 1) {
+            Layer L = layer(l);
+            if (kind == 4) L.o_rows = d_o, L.ld_o = kValue;
+            if (kind == 1 || kind == 4) {
                 CK(chunk(L, st));
             } else if (kind >= 2) {
                 CK(chunk_wy(L, st, true, kind == 3 ? 1 : 0));
@@ -1075,6 +1100,13 @@ void prompt_speed(const Fixture& fx, int C, bool with_wy = true) {
     const Timing ta = time_us([&] { CK(cudaGraphLaunch(ga, st)); }, st, reps);
     const Timing tb = time_us([&] { CK(cudaGraphLaunch(gb, st)); }, st, reps);
     CK(cudaGetLastError());
+    if (d_o) {
+        cudaGraphExec_t gp = capture(4);
+        const double per_p = time_us([&] { CK(cudaGraphLaunch(gp, st)); }, st, reps).best_us / NL / C, per_1 = tb.best_us / NL / C;
+        CK(cudaGraphExecDestroy(gp));
+        CK(cudaFree(d_o));
+        std::printf("RESULT gdn prompt C=%4d us/token/layer | chunk %6.3f | in parts %6.3f (%.2fx)\n", C, per_1, per_p, per_1 / per_p);
+    }
     double tk[4] = {};   // best us per token and layer of kinds 2..3
     for (int kind = 2; kind <= (with_wy ? 3 : 1); ++kind) {
         cudaGraphExec_t gk = capture(kind);
@@ -1122,6 +1154,14 @@ void measure_ceiling() {
     double ghz = 0;
     for (int i = 0; i < sms; ++i) ghz += (double)clk[2 * i] / (double)clk[2 * i + 1] / sms;
     std::printf("RESULT SM clock while busy %.3f GHz (clock64 over 2 ms of globaltimer, mean of %d SMs)\n", ghz, sms);
+#if FP4_SM80
+    {   // FP32 multiply-adds per clock and SM
+        const int iters = 4096, threads = 1024;
+        float* d_o = dalloc<float>(1);
+        const Timing t = time_us([&] { fma_probe<<<sms * 2, threads>>>(d_o, iters, 0.999f); }, nullptr, 5);
+        const double fmas = 2.0 * sms * threads * (double)iters * 16;
+        std::printf("RESULT FP32 fma.rn.f32: %.1f fma per clock and SM (%.2f T fma/s)\n",
+#else
     for (bool packed : {false, true}) {   // FP32 multiply-adds per clock and SM
         const int iters = 4096, threads = 1024;
         float* d_o = dalloc<float>(1);
@@ -1132,6 +1172,7 @@ void measure_ceiling() {
         const Timing t = time_us(run, nullptr, 5);
         const double fmas = 2.0 * sms * threads * (double)iters * 16;
         std::printf("RESULT FP32 %s: %.1f fma per clock and SM (%.2f T fma/s)\n", packed ? "fma.rn.f32x2" : "fma.rn.f32",
+#endif
                     fmas / (t.best_us * 1e-6) / (ghz * 1e9) / sms, fmas / (t.best_us * 1e-6) / 1e12);
         cudaFree(d_o);
     }

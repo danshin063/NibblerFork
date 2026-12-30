@@ -17,6 +17,7 @@ set(FP4_ALL_COMPONENTS
     src/server
     tests/server
     src/gpu
+    tests/gpu
     src/model
     src/load
     tests/load
@@ -26,6 +27,8 @@ set(FP4_ALL_COMPONENTS
     tests/kern/qsa
     src/kern/prod
     tests/kern/prod
+    src/kern/cpu
+    tests/kern/cpu
     src/kern/moe
     tests/kern/moe
     src/kern/head
@@ -36,6 +39,7 @@ set(FP4_ALL_COMPONENTS
     tests/kern/ple
     src/kern/draft
     tests/kern/draft
+    tests/kern/flash
     src/vision
     tests/vision
     src/engine

@@ -8,11 +8,16 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "src/model/dims.h"
+
 namespace fp4::qsa {
 
 // Model sizes (spec 03 section 2).
-inline constexpr int kLayers = 10;        // full-attention layers (model layers 3, 7, ..., 39)
-inline constexpr int kHeads = 16;         // query heads; head h reads key/value head h / 8
+inline constexpr int kLayers = dims::kAttnLayers;   // 10 full-attention layers (model layers 3, 7, ..., 39); the comments give Qwen4's
+// Flash-Next: the MTP block (src/engine/mtp.h) has one full-attention layer of its own. Its cells lie behind the model's layers in every
+// page and TAIL, so the pages' sharing, the snapshots and the host tier carry them like the others.
+inline constexpr int kMtpLayers = FP4_FLASH_NEXT ? 1 : 0, kPoolLayers = kLayers + kMtpLayers;
+inline constexpr int kHeads = dims::kHeads;         // 16 query heads; head h reads key/value head h / 8 (Flash-Next: 24, h / 12)
 inline constexpr int kKvHeads = 2;
 inline constexpr int kDim = 256;          // head width
 inline constexpr int kQg = 2 * kHeads * kDim;   // q_proj rows: per head 256 query rows, then 256 gate rows (8192)
@@ -42,7 +47,7 @@ inline constexpr size_t kLayerK = 0;
 inline constexpr size_t kLayerV = (size_t)kKvHeads * kPageTokens * kCellBytes;            // 262,144
 inline constexpr size_t kLayerKg = 2 * kLayerV;                                            // 524,288
 inline constexpr size_t kLayerBytes = kLayerKg + (size_t)(kPageTokens / kGroup) * kIdxDim * 4;   // 557,056
-inline constexpr size_t kPageBytes = (size_t)kLayers * kLayerBytes;                        // 5,570,560
+inline constexpr size_t kPageBytes = (size_t)kPoolLayers * kLayerBytes;                        // 5,570,560
 
 // The int8 KV page (A19 stage 2, stage-2 group kv8, Layer::kv8; the format is fixed per server start). Every K and V
 // value of a cell is an int8 code c in -127..127 times a power-of-two scale 2^e shared by kKv8Group values of the cell
@@ -61,7 +66,7 @@ inline constexpr size_t kLayerKe8 = 2 * kLayerV8;                               
 inline constexpr size_t kLayerVe8 = kLayerKe8 + (size_t)kKvHeads * kPageTokens * kKv8Exps; // 264,192
 inline constexpr size_t kLayerKg8 = kLayerVe8 + (size_t)kKvHeads * kPageTokens * kKv8Exps; // 266,240
 inline constexpr size_t kLayerBytes8 = kLayerKg8 + (size_t)(kPageTokens / kGroup) * kIdxDim * 4;   // 299,008
-inline constexpr size_t kPageBytes8 = (size_t)kLayers * kLayerBytes8;                      // 2,990,080
+inline constexpr size_t kPageBytes8 = (size_t)kPoolLayers * kLayerBytes8;                      // 2,990,080
 __host__ __device__ inline constexpr size_t page_bytes(bool kv8) { return kv8 ? kPageBytes8 : kPageBytes; }
 __host__ __device__ inline constexpr size_t layer_bytes(bool kv8) { return kv8 ? kLayerBytes8 : kLayerBytes; }
 __host__ __device__ inline constexpr size_t layer_kg(bool kv8) { return kv8 ? kLayerKg8 : kLayerKg; }
@@ -77,11 +82,11 @@ __host__ __device__ inline constexpr size_t layer_kg(bool kv8) { return kv8 ? kL
 // pool's pages) holds the leaves' group keys: window row r at group r.
 inline constexpr size_t kK16Norms = 64 * 256;                 // 16,384: K16 of one layer
 inline constexpr size_t kK16Layer = kK16Norms + 64 * 8;       // 16,896
-inline constexpr size_t kK16Page = kLayers * kK16Layer;       // 168,960
+inline constexpr size_t kK16Page = kPoolLayers * kK16Layer;       // 168,960
 
 // TAIL of one slot (spec 03 5.1, A11): raw index keys of the open group, f32, [layer][4][128]; entry q mod 4 holds
 // position q's key (entries 0..2 are used). Written only by commit(); part of a conversation snapshot (A17).
-inline constexpr size_t kTailFloats = (size_t)kLayers * 4 * kIdxDim;                      // 5,120 floats
+inline constexpr size_t kTailFloats = (size_t)kPoolLayers * 4 * kIdxDim;                      // 5,120 floats
 
 // One slot's rows in a window. Rows of a slot are consecutive window rows at consecutive positions. The table lives
 // in device or mapped memory, so one captured graph serves every round (F3).
@@ -192,6 +197,11 @@ struct Layer {
     // the leaves' copies.
     uint8_t* ikey16 = nullptr;
     int ikey16_leaf = 0;
+#if FP4_FLASH_NEXT
+    // Timing only (tests/kern/flash heads): attend() runs `head_blocks` blocks of 8 query heads per row, block_step apart. The
+    // model needs all: 4, 1. 2, 2 = one block per key/value head: what a kernel that took 12 heads at once could save at most.
+    int head_blocks = 4, block_step = 1;
+#endif
 };
 
 // Commit of all 10 layers after accept (A11): TAIL <- raw keys of positions 4 floor(n'/4) .. n'-1, n' = pos0 + keep.
@@ -204,6 +214,7 @@ struct Commit {
     uint8_t* pool = nullptr;  const int32_t* pages = nullptr;  int ld_pages = 0;
     bool kv8 = false;   // the pool's format (Layer::kv8)
     uint8_t* ikey16 = nullptr;  int ikey16_leaf = 0;   // Key16 (Layer::ikey16): the kept leaf's copy goes there too
+    int first = 0, count = kLayers;   // these layers only (the MTP block's own commits: kLayers, 1); rwin: that of layer 0
 };
 
 // Launches. All kernels are graph-capturable, allocate nothing, use PDL (launch_dependents at the start, wait before
@@ -260,7 +271,11 @@ inline constexpr int kPickWaveMin = 8192;
 // Without a call, NIBBLER_BOUND_FORM=<0..3> decides (read once), else kBoundFormDefault.
 void set_bound_form(int form);
 int bound_form();   // the form prompt() launches now (the engine allocates Layer::kg16 only for form 3)
+#if FP4_SM80
+inline constexpr int kBoundFormDefault = 1;   // upstream 3 (mbarrier ring, 9.0+); the same selections
+#else
 inline constexpr int kBoundFormDefault = 3;
+#endif
 
 // Scratch sizes in elements for rows_cap rows (max_groups = groups of the longest context, T / 4).
 inline constexpr size_t scratch_qn(int rows) { return (size_t)rows * kHeads * kDim; }

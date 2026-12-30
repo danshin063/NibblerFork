@@ -4,8 +4,13 @@
 # then writes the systemd user service. Rerun it to repair or update: files that are already right are kept.
 # The Linux twin of install.ps1: the same layout, the same settings.json, the same models.json.
 # Needs bash, curl, sha256sum and python3 (standard library only); nothing is installed system-wide, no sudo.
-#   ./install.sh                           to ~/.local/share/nibbler, the model files from Hugging Face (45 GB)
-#   ./install.sh --target /data/nibbler    another folder
+#   ./install.sh                           the program to installed/ of the project folder when the package is in its
+#                                          build/release/, else to ~/.local/share/nibbler; the model files (45 GB)
+#                                          from Hugging Face to the models folder, see --models-dir
+#   ./install.sh --target /data/nibbler    another folder (the model files then go into its models/)
+#   ./install.sh --models-dir /data/models all model files (qwen4-nvfp4/, dflash2/, w4/; 45 GB) in this folder. Without it:
+#                                          NIBBLER_MODELS (environment), else what an earlier run kept in settings.json
+#                                          ("modelsDir"), else /mnt/1tbm2ssd/NibblerModels
 #   ./install.sh --source /mnt/usb [--link]  model files from a folder (found by file name, also behind symbolic
 #                                          links such as a Hugging Face cache; checked by sha256); --link: hard links
 #                                          instead of copies when the folder is on the same file system
@@ -40,7 +45,8 @@ OPTIONAL=(package.json INSTALL.txt)
 # What a start with the installer's defaults takes (192K context, 8 slots; nibbler.exe --plan on Windows, 2026-12-18,
 # installer/install.ps1): about 27 GiB on the GPU and 22.75 GiB of pinned memory. Here both come out of the same
 # memory. Only for the warning before the install; the installed nibbler --plan gives this machine's own numbers.
-NEED_NOW_GIB=50
+NEED_NOW_GIB=10
+DEFAULT_MODELS_DIR=/mnt/1tbm2ssd/NibblerModels
 
 if [ -t 1 ]; then
     C_RED=$'\e[31m' C_GREEN=$'\e[32m' C_YELLOW=$'\e[33m' C_BOLD=$'\e[1m' C_OFF=$'\e[0m'
@@ -135,7 +141,7 @@ def setting(path, key):
     out('' if v is None else v)
 
 # settings.json: the defaults, then what the file held (a rerun keeps it), then the port and the model folder
-def settings_write(path, port, model_dir):
+def settings_write(path, port, model_dir, models_dir):
     s = {'port': 8085, 'ctx': 196608, 'slots': 8, 'listen': '127.0.0.1', 'apiKey': ''}
     state = 'ok'
     if os.path.exists(path):
@@ -148,6 +154,8 @@ def settings_write(path, port, model_dir):
     if int(port) > 0: s['port'] = int(port)
     if model_dir: s['modelDir'] = model_dir
     else: s.pop('modelDir', None)
+    if models_dir: s['modelsDir'] = models_dir
+    else: s.pop('modelsDir', None)
     with open(path + '.new', 'w', encoding='utf-8', newline='\n') as f:
         json.dump(s, f, indent=2); f.write('\n')
     os.replace(path + '.new', path)
@@ -259,6 +267,7 @@ F_DIR=() F_NAME=() F_SIZE=() F_SHA=() F_KIND=() F_REPO=() F_COMMIT=() F_PATH=()
 CP_NAMES=()                 # every file name of every checkpoint models.json offers
 declare -A SRC_CANDS=()     # file name -> lines "size<TAB>path" found under --source
 MOVED_FROM=()               # where the checkpoint's files were before the model folder changed
+MOVED_ROOTS=()              # the models folder before --models-dir changed it
 
 # Where a model file is, or goes
 model_path() {
@@ -278,6 +287,10 @@ candidates() {
             if [ "$sz" = "${F_SIZE[$i]}" ]; then printf '%s\n' "$p"; fi
         done <<< "${SRC_CANDS[${F_NAME[$i]}]}"
     fi
+    for from in "${MOVED_ROOTS[@]}"; do
+        p=$from/${F_DIR[$i]}/${F_NAME[$i]}
+        if [ -f "$p" ] && [ "$(stat -L -c %s -- "$p")" = "${F_SIZE[$i]}" ]; then printf '%s\n' "$p"; fi
+    done
     if [ "${F_DIR[$i]}" = "$CP_DIR" ]; then
         for from in "${MOVED_FROM[@]}"; do
             p=$from/${F_NAME[$i]}
@@ -369,16 +382,16 @@ unit_word() {
 systemd_user() { command -v systemctl > /dev/null 2>&1 && systemctl --user show-environment > /dev/null 2>&1; }
 
 main() {
-    local TARGET='' SOURCE='' CHECKPOINT='' MODEL_DIR='' NO_MODEL_DIR=0 PORT=0 AUTOSTART='' UNATTENDED=0 VERIFY=0 FORCE=0
-    local MIN_RAM_GB=100 MIN_DISK_GB=50 MIN_DRIVER=''
+    local TARGET='' TARGET_GIVEN=0 MODELS_OPT='' SOURCE='' CHECKPOINT='' MODEL_DIR='' NO_MODEL_DIR=0 PORT=0 AUTOSTART='' UNATTENDED=0 VERIFY=0 FORCE=0
+    local MIN_RAM_GIVEN=0 MIN_RAM_GB=24 MIN_DISK_GB=50 MIN_DRIVER=''
     LINK=0
     while [ $# -gt 0 ]; do
         case $1 in
-            --target | --source | --checkpoint | --model-dir | --port | --min-ram-gb | --min-disk-gb | --min-driver)
+            --target | --models-dir | --source | --checkpoint | --model-dir | --port | --min-ram-gb | --min-disk-gb | --min-driver)
                 if [ $# -lt 2 ]; then die "$1 needs a value"; fi
                 case $1 in
-                    --target) TARGET=$2 ;; --source) SOURCE=$2 ;; --checkpoint) CHECKPOINT=$2 ;;
-                    --model-dir) MODEL_DIR=$2 ;; --port) PORT=$2 ;; --min-ram-gb) MIN_RAM_GB=$2 ;;
+                    --target) TARGET=$2; TARGET_GIVEN=1 ;; --models-dir) MODELS_OPT=$2 ;; --source) SOURCE=$2 ;; --checkpoint) CHECKPOINT=$2 ;;
+                    --model-dir) MODEL_DIR=$2 ;; --port) PORT=$2 ;; --min-ram-gb) MIN_RAM_GB=$2; MIN_RAM_GIVEN=1 ;;
                     --min-disk-gb) MIN_DISK_GB=$2 ;; --min-driver) MIN_DRIVER=$2 ;;
                 esac
                 shift 2 ;;
@@ -407,7 +420,7 @@ main() {
         if ! command -v "$t" > /dev/null 2>&1; then missing+=("$t"); fi
     done
     if [ ${#missing[@]} -gt 0 ]; then
-        die "The installer needs ${missing[*]}; nothing was changed. On DGX OS and Ubuntu: sudo apt install ${missing[*]/sha256sum/coreutils}"
+        die "The installer needs ${missing[*]}; nothing was changed. On Debian and Ubuntu: sudo apt-get install --no-upgrade ${missing[*]/sha256sum/coreutils}"
     fi
     missing=()
     for t in "${REQUIRED[@]}"; do
@@ -419,10 +432,30 @@ main() {
     fi
     local VERSION=''
     if [ -f "$HERE/package.json" ]; then VERSION=$(py pkg "$HERE/package.json" version); fi
-    if [ -z "$TARGET" ]; then TARGET=${XDG_DATA_HOME:-$HOME/.local/share}/nibbler; fi
+    # A package still in the project folder that built it installs into that folder: nothing goes to the home folder
+    local HOME_TARGET=${XDG_DATA_HOME:-$HOME/.local/share}/nibbler PROJECT=''
+    if [[ $HERE == */build/release/* ]] && [ -f "$HERE/../../../build.sh" ] && [ -f "$HERE/../../../tools/cmp170hx.sh" ]; then
+        PROJECT=$(cd "$HERE/../../.." && pwd)
+    fi
+    if [ -z "$TARGET" ]; then
+        if [ -n "$PROJECT" ]; then TARGET=$PROJECT/installed; else TARGET=$HOME_TARGET; fi
+    fi
     TARGET=$(folder "$TARGET")
     if [ "$TARGET" = / ]; then die '--target: not the root folder'; fi
-    MODELS_DIR=$TARGET/models
+    # The models folder: --models-dir, NIBBLER_MODELS, settings.json's "modelsDir", the install folder's own models/ when
+    # an earlier run filled it or --target was given, else the default
+    local OWN_MODELS=$TARGET/models OLD_MODELS='' MODELS_OUTSIDE=0 MODELS_CHANGED=0
+    if [ -f "$TARGET/settings.json" ]; then OLD_MODELS=$(py setting "$TARGET/settings.json" modelsDir 2> /dev/null) || OLD_MODELS=''; fi
+    if [ -z "$OLD_MODELS" ] && [ -f "$OWN_MODELS/.verified.json" ]; then OLD_MODELS=$OWN_MODELS; fi
+    if [ -n "$MODELS_OPT" ]; then MODELS_DIR=$MODELS_OPT
+    elif [ -n "${NIBBLER_MODELS:-}" ]; then MODELS_DIR=$NIBBLER_MODELS
+    elif [ -n "$OLD_MODELS" ]; then MODELS_DIR=$OLD_MODELS
+    elif [ "$TARGET_GIVEN" = 1 ]; then MODELS_DIR=$OWN_MODELS
+    else MODELS_DIR=$DEFAULT_MODELS_DIR; fi
+    MODELS_DIR=$(folder "$MODELS_DIR")
+    if [ "$MODELS_DIR" = / ] || [ "$MODELS_DIR" = "$TARGET" ]; then die "--models-dir: $MODELS_DIR cannot be the models folder; give a folder of its own."; fi
+    if [ "$MODELS_DIR" != "$OWN_MODELS" ]; then MODELS_OUTSIDE=1; fi
+    if [ -n "$OLD_MODELS" ] && [ "$(folder "$OLD_MODELS")" != "$MODELS_DIR" ]; then MODELS_CHANGED=1; MOVED_ROOTS+=("$(folder "$OLD_MODELS")"); fi
     local EXE=$TARGET/bin/nibbler
 
     # The model folder: where the files of the checkpoint (models.json's checkpoints.dir) are kept when not in the
@@ -495,7 +528,9 @@ main() {
     fi
     local TOTAL_BYTES=0
     for i in "${!F_NAME[@]}"; do TOTAL_BYTES=$((TOTAL_BYTES + F_SIZE[i])); done
-    if [ -n "$VERSION" ]; then say "Version $VERSION, into $TARGET"; else say "Into $TARGET"; fi
+    if [ -n "$VERSION" ]; then say "Version $VERSION"; fi
+    say "Program (a few files) in $TARGET"
+    say "Model files (45 GB) in $MODELS_DIR"
     if [ "$(id -u)" = 0 ]; then note 'You run the installer as root: it installs for the user root. Run it without sudo to install for yourself.'; fi
 
     # Model files in --source, by file name (links are followed: a Hugging Face cache holds links to its blobs)
@@ -523,13 +558,21 @@ main() {
 
     local arch
     arch=$(uname -m)
-    if [ "$arch" = aarch64 ]; then check ok 'Arm Linux' "$arch"
-    else check fail 'Arm Linux' "$arch" 'Nibbler for Linux runs on the NVIDIA DGX Spark (aarch64, the GB10 chip). There is no build for other processors.'; fi
+    # The one GPU this program was built for (package.json; build.sh NIBBLER_GPU)
+    local for_gpu='' need_arch=x86_64 need_cap=8.0 cuda_default=13.3 card='an unlocked CMP 170HX (GA100, compute capability 8.0) with 64 GB'
+    if [ -f "$HERE/package.json" ]; then for_gpu=$(py pkg "$HERE/package.json" gpu); fi
+    if [ "$for_gpu" = spark ]; then
+        need_arch=aarch64 need_cap=12.1 cuda_default=13.5 card='an RTX Spark or DGX Spark (compute capability 12.1)'
+        if [ "$MIN_RAM_GIVEN" = 0 ]; then MIN_RAM_GB=100; fi
+        NEED_NOW_GIB=50
+    fi
+    if [ "$arch" = "$need_arch" ]; then check ok 'Processor' "$arch"
+    else check fail 'Processor' "$arch" "This build is for $need_arch Linux with $card."; fi
 
     # The GPU and its driver, from nvidia-smi. On the DGX Spark it reports no memory size (the memory is the
     # system's), so only the name, the compute capability and the versions are read.
     local smi rows line gpu_name='' gpu_cap='' gpu_driver='' seen='' cuda='' n cap drv
-    local driver_fix='nvidia-smi must work: DGX OS ships the NVIDIA driver, so update the system (sudo apt update && sudo apt full-upgrade) and restart. Under WSL the driver is the Windows one.'
+    local driver_fix='nvidia-smi must work and show the card.'
     smi=$(command -v nvidia-smi || true)
     if [ -n "$smi" ]; then
         rows=$("$smi" --query-gpu=name,compute_cap,driver_version --format=csv,noheader,nounits 2> /dev/null || true)
@@ -537,7 +580,7 @@ main() {
             if [[ $line =~ ^(.*),[[:space:]]*([^,]*),[[:space:]]*([^,]*)$ ]]; then
                 n=$(trim "${BASH_REMATCH[1]}"); cap=$(trim "${BASH_REMATCH[2]}"); drv=$(trim "${BASH_REMATCH[3]}")
                 seen+="${seen:+; }$n ($cap)"
-                if [ -z "$gpu_name" ] && [ "$cap" = 12.1 ]; then gpu_name=$n; gpu_cap=$cap; gpu_driver=$drv; fi
+                if [ -z "$gpu_name" ] && [ "$cap" = "$need_cap" ]; then gpu_name=$n; gpu_cap=$cap; gpu_driver=$drv; fi
             fi
         done <<< "$rows"
         cuda=$("$smi" 2> /dev/null | sed -n 's/.*CUDA\( UMD\)\{0,1\} Version: *\([0-9][0-9.]*\).*/\2/p' | head -n 1 || true)
@@ -545,13 +588,13 @@ main() {
     if [ -z "$smi" ]; then
         check fail 'NVIDIA GPU' 'nvidia-smi not found' "$driver_fix"
     elif [ -z "$gpu_name" ]; then
-        check fail 'NVIDIA GPU' "${seen:+found: }${seen:-nvidia-smi lists no GPU}" 'Nibbler needs the GB10 or N1X GPU (compute capability 12.1): the NVIDIA DGX Spark.'
+        check fail 'NVIDIA GPU' "${seen:+found: }${seen:-nvidia-smi lists no GPU}" "This Nibbler needs $card."
     else
         check ok 'NVIDIA GPU' "$gpu_name, compute capability $gpu_cap"
-        # The driver must know the CUDA version the program was built with (package.json; 13.5 today)
+        # The driver must know the CUDA version the program was built with (package.json; 13.3 today)
         local want_cuda=''
         if [ -f "$HERE/package.json" ]; then want_cuda=$(py pkg "$HERE/package.json" cuda); fi
-        want_cuda=${want_cuda:-13.5}
+        want_cuda=${want_cuda:-$cuda_default}
         local driver_text="$gpu_driver${cuda:+, CUDA $cuda}"
         if [ -n "$MIN_DRIVER" ] && ! version_ge "$gpu_driver" "$MIN_DRIVER"; then
             check fail 'NVIDIA driver' "$driver_text (needs $MIN_DRIVER or newer)" "$driver_fix"
@@ -568,7 +611,8 @@ main() {
         local ldconfig
         ldconfig=$(command -v ldconfig || true)
         if [ -z "$ldconfig" ] && [ -x /sbin/ldconfig ]; then ldconfig=/sbin/ldconfig; fi
-        if [ -n "$ldconfig" ] && ! "$ldconfig" -p 2> /dev/null | grep -q 'libcuda\.so\.1'; then
+        # not grep -q: it stops reading at the first hit, ldconfig dies of SIGPIPE and pipefail makes that "not found"
+        if [ -n "$ldconfig" ] && ! "$ldconfig" -p 2> /dev/null | grep 'libcuda\.so\.1' > /dev/null; then
             check fail 'CUDA driver library' 'libcuda.so.1 is not among the system'"'"'s libraries' "It is part of NVIDIA's driver packages. $driver_fix"
         fi
     fi
@@ -579,14 +623,14 @@ main() {
     if [ -n "$need_glibc" ]; then
         have_glibc=$(getconf GNU_LIBC_VERSION 2> /dev/null | awk '{ print $2 }' || true)
         if [ -n "$have_glibc" ] && version_ge "$have_glibc" "$need_glibc"; then check ok 'C library' "glibc $have_glibc (needs $need_glibc or newer)"
-        else check fail 'C library' "glibc ${have_glibc:-not found} (needs $need_glibc or newer)" 'This Nibbler was built for DGX OS 7 / Ubuntu 24.04 or newer. Update the system, or build Nibbler from source on this machine (docs/linux.md).'; fi
+        else check fail 'C library' "glibc ${have_glibc:-not found} (needs $need_glibc or newer)" 'Build Nibbler from source on this machine (docs/cmp170hx.md).'; fi
     fi
     local lacking=''
-    if [ "$arch" = aarch64 ] && command -v ldd > /dev/null 2>&1; then
+    if [ "$arch" = "$need_arch" ] && command -v ldd > /dev/null 2>&1; then
         lacking=$(ldd "$HERE/bin/nibbler" 2>&1 | grep 'not found' | sed 's/^[[:space:]]*//' | tr '\n' ';' || true)
     fi
     if [ -n "$lacking" ]; then
-        check fail 'Libraries' "nibbler needs: ${lacking%;}" 'libcurl comes with curl: sudo apt install libcurl4t64 (Ubuntu 24.04, DGX OS 7). Everything else it needs is part of the base system.'
+        check fail 'Libraries' "nibbler needs: ${lacking%;}" 'libcurl comes with curl: sudo apt-get install --no-upgrade curl. Everything else it needs is part of the base system.'
     fi
 
     # Memory: one pool for Linux and the GPU. MemTotal is a few GB less than the modules (firmware and the kernel
@@ -594,12 +638,13 @@ main() {
     local mem_total mem_avail running
     mem_total=$(($(awk '/^MemTotal:/ { print $2 }' /proc/meminfo) * 1024))
     mem_avail=$(($(awk '/^MemAvailable:/ { print $2 }' /proc/meminfo) * 1024))
-    local mem_note='Linux and the GPU share it: there is no GPU memory share to set'
+    local mem_note='the model and its tables sit on the card'
+    if [ "$for_gpu" = spark ]; then mem_note='Linux and the GPU share it'; fi
     if [ "$wsl" = 1 ]; then mem_note='WSL: this is what Windows gives Linux; the GPU share is set in Windows (NVIDIA app)'; fi
     if [ "$mem_total" -ge "$(to_bytes "$MIN_RAM_GB")" ]; then
         check ok 'Memory' "$(gb "$mem_total") (needs $MIN_RAM_GB GB); $mem_note"
     else
-        check fail 'Memory' "$(gb "$mem_total") (needs $MIN_RAM_GB GB); $mem_note" "Nibbler needs a machine with 128 GB of memory (the DGX Spark); this one has $(gb "$mem_total")."
+        check fail 'Memory' "$(gb "$mem_total") (needs $MIN_RAM_GB GB); $mem_note" "This machine has $(gb "$mem_total"); --min-ram-gb lowers the limit."
     fi
     # What is free now: a warning, since programs can be stopped after the install. A running Nibbler holds that
     # memory itself, so the number would be wrong; the server checks again at every start.
@@ -609,13 +654,26 @@ main() {
     elif [ "$mem_avail" -ge $((NEED_NOW_GIB * GIB)) ]; then
         check ok 'Memory free now' "$(gb "$mem_avail") available (a start takes about $NEED_NOW_GIB GB)"
     else
-        check warn 'Memory free now' "$(gb "$mem_avail") available; a start takes about $NEED_NOW_GIB GB (the model on the GPU and the server's pinned memory come out of the same memory)" 'Before you start Nibbler, stop programs that hold memory, other model servers above all. start-nibbler.sh --plan says whether a start fits.'
+        check warn 'Memory free now' "$(gb "$mem_avail") available; a start takes about $NEED_NOW_GIB GB (read buffers, conversation snapshots)" 'Before you start Nibbler, stop programs that hold memory, other model servers above all. start-nibbler.sh --plan says whether a start fits.'
     fi
 
-    # Free disk space on the target's file system, minus what is already there (or will be a hard link). A model
+    # A models folder elsewhere: its drive must be there (an unmounted /mnt/<disk> is a plain folder of the system disk,
+    # and 45 GB would land there) and this user must be able to write to it
+    if [ "$MODELS_OUTSIDE" = 1 ]; then
+        local up; up=$(existing_dir "$MODELS_DIR")
+        if [[ $MODELS_DIR == /mnt/* || $MODELS_DIR == /media/* ]] && [ "$(fs_id "$MODELS_DIR")" = "$(fs_id /)" ]; then
+            check fail 'Models folder' "$MODELS_DIR is on the system disk: its drive is not mounted" 'Mount the drive, or give another folder: install.sh --models-dir <folder>'
+        elif [ ! -w "$up" ]; then
+            check fail 'Models folder' "$up is not writable for $(id -un)" "sudo mkdir -p '$MODELS_DIR' && sudo chown $(id -un): '$MODELS_DIR'   (or another folder: install.sh --models-dir <folder>)"
+        else
+            check ok 'Models folder' "$MODELS_DIR"
+        fi
+    fi
+
+    # Free disk space on the models folder's file system, minus what is already there (or will be a hard link). A model
     # folder on another file system takes the checkpoint's bytes, and is checked for what it still has to hold.
     local present=0 cp_elsewhere=0 cp_total=0 cp_missing=0 dest have part_size cand linkable
-    if [ -n "$MODEL_FOLDER" ] && [ "$(fs_id "$MODEL_FOLDER")" != "$(fs_id "$TARGET")" ]; then cp_elsewhere=1; fi
+    if [ -n "$MODEL_FOLDER" ] && [ "$(fs_id "$MODEL_FOLDER")" != "$(fs_id "$MODELS_DIR")" ]; then cp_elsewhere=1; fi
     for i in "${!F_NAME[@]}"; do
         dest=$(model_path "$i"); have=0
         if [ -f "$dest" ] && [ "$(stat -L -c %s -- "$dest")" = "${F_SIZE[$i]}" ]; then
@@ -653,13 +711,13 @@ main() {
             check fail 'Free disk space (model folder)' "$(gb "$free") free (needs $(gb "$cp_missing") for the checkpoint in $MODEL_FOLDER)" "Free $(gb $((cp_missing - free))) there, or give another folder: install.sh --model-dir <folder>"
         fi
     fi
-    free=$(free_bytes "$TARGET")
+    free=$(free_bytes "$MODELS_DIR")
     if [ -z "$free" ]; then
-        check ok 'Free disk space' "could not read the free space of $TARGET"
+        check ok 'Free disk space' "could not read the free space of $MODELS_DIR"
     elif [ "$free" -ge "$need_bytes" ]; then
         check ok 'Free disk space' "$(gb "$free") free (needs $(gb "$need_bytes"); $(gb "$present") of model files already there)"
     else
-        check fail 'Free disk space' "$(gb "$free") free (needs $(gb "$need_bytes"); $(gb "$present") of model files already there)" "Free $(gb $((need_bytes - free))), or install to another disk (install.sh --target <folder>), or keep the checkpoint on one (install.sh --model-dir <folder>)"
+        check fail 'Free disk space' "$(gb "$free") free (needs $(gb "$need_bytes"); $(gb "$present") of model files already there)" "Free $(gb $((need_bytes - free))), or install to another disk (install.sh --target <folder>), or keep the model files on one (install.sh --models-dir <folder>)"
     fi
 
     if [ "$FAILED" -gt 0 ]; then
@@ -677,10 +735,10 @@ main() {
     local pids
     pids=$(pids_of_install "$EXE" | tr '\n' ' ')
     pids=${pids% }
-    if [ -n "$pids" ] && [ "$MODEL_FOLDER_CHANGED" = 1 ]; then
+    if [ -n "$pids" ] && [ $((MODEL_FOLDER_CHANGED + MODELS_CHANGED)) -gt 0 ]; then
         die "Nibbler is running from $TARGET (PID $pids). Stop it first ($TARGET/stop-nibbler.sh): the model's folder changes."
     fi
-    mkdir -p -- "$TARGET/bin" "$MODELS_DIR" || die "Could not make $TARGET."
+    mkdir -p -- "$TARGET/bin" "$MODELS_DIR" || die "Could not make $TARGET or $MODELS_DIR."
     local copied=0 keep
     for x in "$HERE"/bin/*; do
         if [ -f "$x" ]; then copy_program_file "$x" "$TARGET/bin/$(basename "$x")" 755; copied=$((copied + 1)); fi
@@ -704,8 +762,10 @@ main() {
 
     # settings.json: the server's settings for start-nibbler.sh, the same keys as on Windows; a rerun keeps what is
     # there and adds what is missing
+    local s_models=''
+    if [ "$MODELS_OUTSIDE" = 1 ]; then s_models=$MODELS_DIR; fi
     local s_state s_port s_ctx s_slots s_listen s_key
-    IFS=$'\x1f' read -r s_state s_port s_ctx s_slots s_listen s_key < <(py settings_write "$TARGET/settings.json" "$PORT" "$MODEL_FOLDER") ||
+    IFS=$'\x1f' read -r s_state s_port s_ctx s_slots s_listen s_key < <(py settings_write "$TARGET/settings.json" "$PORT" "$MODEL_FOLDER" "$s_models") ||
         die "Could not write $TARGET/settings.json."
     if [ "$s_state" = bad ]; then note '  settings.json was not valid JSON (kept as settings.json.bad); writing the defaults'; fi
     if [ "$s_key" = key ]; then s_key=', with an API key'; else s_key=''; fi
@@ -786,6 +846,7 @@ main() {
     for i in "${!F_NAME[@]}"; do known[${F_DIR[$i]}/${F_NAME[$i]}]=1; done
     if [ ${#BAD[@]} -eq 0 ]; then
         local -A dirs=()
+        local is_ours
         for i in "${!F_NAME[@]}"; do
             if [ -n "$MODEL_FOLDER" ] && [ "${F_DIR[$i]}" = "$CP_DIR" ]; then continue; fi
             dirs[${F_DIR[$i]}]=1
@@ -795,6 +856,14 @@ main() {
                 if [ ! -f "$x" ] && [ ! -L "$x" ]; then continue; fi
                 base=$(basename "$x")
                 if [ -z "${known[$d/$base]:-}" ] && [ -z "${known[$d/${base%.part}]:-}" ]; then
+                    # A models folder elsewhere is the user's: only another checkpoint's files of models.json go
+                    if [ "$MODELS_OUTSIDE" = 1 ]; then
+                        is_ours=0
+                        for name in "${CP_NAMES[@]}"; do
+                            if [ "$d" = "$CP_DIR" ] && [ "$name" = "${base%.part}" ]; then is_ours=1; fi
+                        done
+                        if [ "$is_ours" = 0 ]; then note "  WARNING  $MODELS_DIR/$d/$base is not part of this version and the server would load it: move it away"; continue; fi
+                    fi
                     rm -f -- "$x"
                     note "  removed  $d/$base (not part of this version; the server would load it)"
                 fi
@@ -832,6 +901,8 @@ main() {
         esac
         if [ -n "$other" ] && [ "$want" = 0 ]; then
             note "  $unit starts another installation ($other); left as it is. start-nibbler.sh --service will not work here; --autostart makes the service this installation's."
+        elif [ -n "$PROJECT" ] && [ "$want" = 0 ] && [ ! -f "$unit" ]; then
+            say '  no service made, nothing written outside the project folder (--autostart makes one)'
         else
             mkdir -p -- "$unit_dir"
             cat > "$unit.new" <<UNIT
@@ -927,6 +998,11 @@ UNIT
         exit 1
     fi
     good "Nibbler is installed in $TARGET ($KEPT model files kept, $GOT fetched)."
+    if [ "$MODELS_OUTSIDE" = 1 ]; then good "The model files are in $MODELS_DIR."; fi
+    if [ -n "$PROJECT" ] && [ "$TARGET" != "$HOME_TARGET" ] && [ -f "$HOME_TARGET/uninstall.sh" ]; then
+        note "An earlier installation is still in $HOME_TARGET. To remove it: $HOME_TARGET/uninstall.sh --keep-models"
+    fi
+    if [ "$MODELS_CHANGED" = 1 ]; then note "The old models folder ${MOVED_ROOTS[0]} was left as it is: delete it yourself if you no longer need it."; fi
     if [ -n "$MODEL_FOLDER" ]; then good "The checkpoint is read from $MODEL_FOLDER."; fi
     say "Start it: $TARGET/start-nibbler.sh (in this terminal) or $TARGET/start-nibbler.sh --service (in the background). Dashboard: http://127.0.0.1:$s_port/"
     if [ "$autostart_on" = 1 ]; then say 'It also starts by itself with your user session.'; fi

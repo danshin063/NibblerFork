@@ -171,7 +171,7 @@ def combining_text(rng: random.Random, size: int) -> str:
 # characters the pattern tells apart: letters (ASCII, Latin-1, CJK, new in Unicode 16/17), marks, digits and other
 # numbers, each kind of white space, \r and \n, the apostrophes, punctuation and symbols, ZWJ, emoji, U+FFFD
 ALPHABET = (["a", "b", "s", "S", "t", "T", "r", "R", "e", "E", "v", "V", "m", "M", "l", "L", "d", "D", "k", "K", "ſ",
-             "é", "ß", "中", "ㄱ", "한", "ж", "࢈", "Ᲊ", "\U0001e5d0"] +
+             "é", "ß", "中", "ㄱ", "한", "\u0436", "࢈", "\u1c89", "\U0001e5d0"] +
             ["́", "̈", "ि", "️", "⃣", "ࢗ"] +
             ["0", "7", "٣", "५", "Ⅻ", "½", "²", "\U00010d40"] +
             [" ", " ", " ", "  ", "\t", "\n", "\n", "\r", "\r\n", "\x0b", "\x0c", "\x1c", "\x85", " ", " ",

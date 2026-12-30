@@ -16,11 +16,12 @@
 
 #include "src/engine/memplan.h"
 #include "src/engine/mrope.h"
+#include "src/model/dims.h"
 #include "src/model/paths.h"
 
 namespace fp4::engine {
 
-inline constexpr int kLayers = 40;
+inline constexpr int kLayers = dims::kLayers;   // 40; Qwen3.8-Flash-Next 48
 inline constexpr int kVocab = 248320;
 inline constexpr int kTopK = 20;            // candidates per pass from the head (sampler, logprobs)
 inline constexpr int kEndOfTurn = 248046;   // <|im_end|>
@@ -54,8 +55,13 @@ inline constexpr int kDraftReach = 2047;
 inline constexpr int kDraftAlt = 8;          // the first position's alternatives per drafted slot (WindowOut::alt)
 
 // Prompt chunks (design A16): one graph per bucket; a prompt is read in chunks of at most the largest bucket.
+#if FP4_FLASH_NEXT
+inline constexpr int kChunkBucketCount = 7;      // 32768: the experts in RAM are read once for twice the rows
+inline constexpr int kChunkBuckets[kChunkBucketCount] = {64, 256, 1024, 4096, 8192, 16384, 32768};
+#else
 inline constexpr int kChunkBucketCount = 6;
 inline constexpr int kChunkBuckets[kChunkBucketCount] = {64, 256, 1024, 4096, 8192, 16384};
+#endif
 // A chunk can also run as sub-graphs ("parts") of a few layers each (design A16 "Interleaving", D8): between two
 // parts the host may run a decode round of the other slots, so a part's time is the other slots' wait. Since
 // 2026-12-16 (src/engine README "Bigger chunks in thinner parts") a chunk read in parts takes the largest bucket
@@ -228,6 +234,14 @@ struct CoreOptions {
                                     // 64 or 128; -1: NIBBLER_COPY_WIDE=<rows> (0, 64, 128), else 0. Needs the chunk
                                     // path (prompt_chunk > 0). On: +~0.6 GB device memory (row buffers, GDN staging,
                                     // PLE rings of 9 + wide rows) and larger snapshot entries (the ring)
+#if FP4_FLASH_NEXT
+    // Qwen3.8-Flash-Next: the most GiB of the card for routed experts, the rest goes to pinned RAM (src/engine/expertplan.h): -1 =
+    // what is free after everything else (or NIBBLER_EXPERTS_CARD: auto, all, GiB), -2 = all or a refusal.
+    double experts_card = -1;
+    int small_kv = -1;              // a discrete card with experts in RAM: the auto KV pool at 2 GiB, 8 GiB of RAM behind it; 0: off
+    // Experts change places between the card and the RAM by use (expertmove.h): NIBBLER_EXPERT_MOVES=<pairs>[,<rounds>], 0 = off. How
+    // often each was chosen is kept in <model_dir>/nibbler-expert-counts.bin for the next start; NIBBLER_EXPERT_COUNTS=<file>, 0 = off.
+#endif
     double host_cache_gib = -1;     // the conversation cache's host tier (README "Host tier"): GiB of pinned Windows
                                     // RAM where evicted conversations keep their KV pages and snapshots (one KV page
                                     // per block; kv8 91,929 tokens per GiB, BF16 49,345, plus ~77 MB per snapshot).
@@ -310,6 +324,8 @@ struct WindowIn {
                                              // kSpecDraw: the drafter block draws this slot's next drafts from its
                                              // distribution q; kSpecAccept: tokens[1..] are the drafts of the slot's
                                              // last kSpecDraw block (a prefix of them), accepted by the rule
+    int source = -1;                         // the slot's text is being copied from its own position `source` on (the token
+                                             // expected after the anchor): only a hint, where the experts needed next are known
 };
 inline constexpr int kSpecDraw = 1, kSpecAccept = 2;
 inline constexpr int kMaxLeaves = 2;
@@ -446,6 +462,11 @@ public:
     bool prompt(int slot, std::span<const int32_t> tokens, const std::function<bool(int)>& progress, std::string* error,
                 int nv4 = -1);
     bool has_drafter() const;
+    int draft_count() const;            // drafts a drafted round offers: kDraftCount, with MTP drafts NIBBLER_MTP's
+    bool draft_alternatives() const;    // WindowOut::alt is filled, and drafts can be drawn from their distribution (DFlash 2 only)
+    // MTP drafts: the token behind the piece that the next prompt() / prompt_start() / prompt window of this slot reads (that one read
+    // only). Without it the draft block's row there is made with a wrong token: drafts, not answers, may suffer.
+    void next_token(int slot, int32_t id);
     int leaf_capacity() const;   // leaves (draft tree) one window may hold in all slots together; 0 = no tree
     int wide_rows() const;       // CoreOptions::wide in effect: rows a one-slot decode window may hold (0: kMaxWindow)
     int prompt_chunk() const;   // 0: no chunk path

@@ -64,7 +64,16 @@ struct Dev {
     T* p = nullptr;
     explicit Dev(size_t n) { CK(cudaMalloc(&p, std::max<size_t>(n, 1) * sizeof(T))); }
     ~Dev() { cudaFree(p); }
+#if FP4_SM80
+    void put(const std::vector<T>& h) {
+        CK(cudaMemcpy(p, h.data(), h.size() * sizeof(T), cudaMemcpyHostToDevice));
+        // A pageable copy to a card of its own may land after cudaMemcpy returns, and the test's stream does not wait for
+        // it: the tail of y0 landed on top of a finished product (CMP 170HX, 2026-12-20).
+        CK(cudaDeviceSynchronize());
+    }
+#else
     void put(const std::vector<T>& h) { CK(cudaMemcpy(p, h.data(), h.size() * sizeof(T), cudaMemcpyHostToDevice)); }
+#endif
     void get(std::vector<T>& h) const { CK(cudaMemcpy(h.data(), p, h.size() * sizeof(T), cudaMemcpyDeviceToHost)); }
 };
 

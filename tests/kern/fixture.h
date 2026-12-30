@@ -149,6 +149,9 @@ T* to_device(const std::vector<T>& h) {
     T* d = nullptr;
     CK(cudaMalloc(&d, h.size() * sizeof(T)));
     CK(cudaMemcpy(d, h.data(), h.size() * sizeof(T), cudaMemcpyHostToDevice));
+#if FP4_SM80
+    CK(cudaDeviceSynchronize());   // a pageable copy may land after cudaMemcpy returns; non-blocking streams do not wait
+#endif
     return d;
 }
 

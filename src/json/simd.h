@@ -1,7 +1,11 @@
 // simd.h - internal to src/json: the NEON steps the reader and the escaper share.
 #pragma once
 
+#ifdef __aarch64__
 #include <arm_neon.h>
+#else
+#include "src/json/vec16.h"
+#endif
 #ifdef _MSC_VER
 #include <intrin.h>
 #endif
@@ -13,7 +17,11 @@ namespace fp4::json::detail {
 // Turns a byte-wise comparison result into 64 bits, four per byte, lowest byte first. NEON has no movemask;
 // this narrowing shift is its cheapest stand-in.
 inline uint64_t nibbles(uint8x16_t mask) noexcept {
+#ifdef __aarch64__
     return vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(mask), 4)), 0);
+#else
+    return nibbles_of(mask);
+#endif
 }
 
 // The index of the first byte that nibbles() marked; `bits` must not be zero. std::countr_zero says the same,

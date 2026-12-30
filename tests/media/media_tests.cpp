@@ -568,6 +568,26 @@ void test_video() {
         return;
     const Array& gidx = golden("clip/indices");
     double run_ms = 0;
+    // The golden frames come from one ffmpeg build. Another version or processor may round YUV to RGB differently by a step
+    // or two: then the hashes cannot match, and the first frame's pixels are held to 3 steps instead.
+    bool same_decoder = true;
+    {
+        const Array& lim = golden("clip/small/limits");
+        VideoOptions o;
+        o.min_pixels = lim.as<int64_t>()[0];
+        o.max_pixels = lim.as<int64_t>()[1];
+        o.cap_pixels_per_frame = lim.as<int64_t>()[2] != 0;
+        const auto v = preprocess_video(clip, o);
+        const Array& ff = golden("clip/small/first_frame");
+        if (v) {
+            const auto frames = unpatchify(v->patches);
+            if (!frames.empty() && frames[0].size() == ff.data.size()) {
+                const int d = diff(frames[0].data(), ff.data.data(), ff.data.size()).max;
+                same_decoder = d == 0 || d > 3;   // above 3 it is no rounding: let the exact checks fail
+            }
+        }
+        if (!same_decoder) std::printf("  NOTE this ffmpeg rounds colours differently from the golden data's: frames within 3 steps, no hashes\n");
+    }
     for (const char* tag : {"default", "small"}) {
         const std::string t = tag;
         const Array& lim = golden("clip/" + t + "/limits");
@@ -587,18 +607,19 @@ void test_video() {
         run_ms = std::max(run_ms, (now_s() - a) * 1e3);
         if (!expect(bool(v), "%s: preprocess_video: %s", tag, v ? "" : v.error().message.c_str())) continue;
         expect(v->missing_frames == 0, "%s: all sampled frames delivered", tag);
-        expect(fnv1a(v->patches.values.get(), size_t(v->patches.rows) * kRowValues * 4) ==
+        if (same_decoder)
+            expect(fnv1a(v->patches.values.get(), size_t(v->patches.rows) * kRowValues * 4) ==
                    uint64_t(golden("clip/" + t + "/patch_hash").as<int64_t>()[0]),
                "%s: patch rows bit-exact with the reference (hash)", tag);
         const auto frames = unpatchify(v->patches);
         const Array& fh = golden("clip/" + t + "/frame_hash");
-        for (size_t k = 0; k < frames.size() && k < size_t(fh.count()); ++k)
+        for (size_t k = 0; same_decoder && k < frames.size() && k < size_t(fh.count()); ++k)
             expect(fnv1a(frames[k].data(), frames[k].size()) == uint64_t(fh.as<int64_t>()[k]),
                    "%s: frame %zu (index %lld) bit-exact", tag, k, (long long)v->plan.frame_indices[k]);
         if (t == "small") {
             const Array& ff = golden("clip/small/first_frame");
             const Diff d = diff(frames[0].data(), ff.data.data(), ff.data.size());
-            expect(d.max == 0, "small: first frame pixels (max diff %d)", d.max);
+            expect(d.max <= (same_decoder ? 0 : 3), "small: first frame pixels (max diff %d)", d.max);
         }
         if (t == "default") {
             const char* want[] = {"<0.3 seconds>", "<1.4 seconds>", "<2.6 seconds>"};
@@ -652,12 +673,14 @@ void test_video() {
                                                      L"-display_rotation", L"90", L"-i", detail::widen(clip), L"-c",
                                                      L"copy", rot};
             r = detail::run_program(detail::ffmpeg_exe(), rargs, [](std::span<const uint8_t>) { return true; }, 30000);
+            const bool can_rotate = r && r->exit_code == 0;   // -display_rotation came with ffmpeg 6.0 (Debian 12 has 5.1)
+            if (!can_rotate) std::printf("  SKIP rotated clip: this ffmpeg has no -display_rotation\n");
             auto ri = probe_video(detail::narrow(rot));
             auto rp = ri ? plan_video(*ri) : fp4::Result<VideoPlan>(std::unexpected(ri.error()));
             auto rv = preprocess_video(detail::narrow(rot));
-            expect(ri && ri->width == 120 && ri->height == 160 && ri->rotation % 180 != 0,
+            if (can_rotate) expect(ri && ri->width == 120 && ri->height == 160 && ri->rotation % 180 != 0,
                    "rotated clip probed as 120x160 (rotation %d)", ri ? ri->rotation : 0);
-            expect(rp && rv && rv->patches.width == rp->width && rv->patches.height == rp->height &&
+            if (can_rotate) expect(rp && rv && rv->patches.width == rp->width && rv->patches.height == rp->height &&
                        rv->patches.height > rv->patches.width,
                    "rotated clip: frames upright, as planned from the probe");
 #ifdef _WIN32

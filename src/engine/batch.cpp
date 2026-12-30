@@ -346,12 +346,14 @@ bool Batch::read_piece(Running& r, bool alone, std::string* error) {
             const int n = std::min({len, kMaxWindow, r.req.cfg.prompt_window > 0 ? r.req.cfg.prompt_window : kMaxWindow});
             const WindowIn wi{s, ids.subspan(static_cast<size_t>(pos), static_cast<size_t>(n))};
             WindowOut wo[1];
+            core_.next_token(s, ids[static_cast<size_t>(pos + n)]);
             if (!core_.window(std::span(&wi, 1), Mode::prompt, wo, &err)) {
                 *error = err;
                 return false;
             }
         } else if (len > 0) {
             const MediaPlan plan{r.spans, r.rows};
+            core_.next_token(s, ids[static_cast<size_t>(seg)]);
             if (!core_.prompt_start(s, ids.subspan(static_cast<size_t>(pos), static_cast<size_t>(len)), &err, r.w4 ? 1 : 0,
                                     r.spans.empty() ? nullptr : &plan, snap)) {
                 complete(s, kDoneError, err);
@@ -461,7 +463,17 @@ bool Batch::decode_round(std::string* error) {
             }
             if (best < 0 || R + 1 > kMaxWindow) break;
             const double t = cost_.ms(R, drafter), t1 = cost_.ms(R + 1, drafter);
-            if (c * t < E * (t1 - t)) break;
+            if (c * t < E * (t1 - t)) {   // not for this row alone: for more of them, up to the next graph's size?
+                Grow g[kMaxWindowSlots];
+                for (int i = 0; i < n; ++i) {
+                    const auto& p = prop[static_cast<size_t>(i)];
+                    const int d = drafts[static_cast<size_t>(i)];
+                    const bool more = d < p.drafts;
+                    const double at = more ? p.chance[d] : 0, before = d ? p.chance[d - 1] : 1;
+                    g[i] = {at, before > 0 ? std::min(1.0, at / before) : 0, !more ? 0 : p.source == kSourceDflash ? core_.draft_count() - d : p.drafts - d};
+                }
+                if (!worth_growing(std::span<const Grow>(g, static_cast<size_t>(n)), E, R, kMaxWindow, cost_, drafter)) break;
+            }
             ++(leaf ? leaves : drafts)[static_cast<size_t>(best)];
             free_leaves -= leaf;
             ++R;

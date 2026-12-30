@@ -189,7 +189,7 @@ Result<std::unique_ptr<ReadQueue>> ReadQueue::open(std::span<const std::filesyst
     // threads at work. The caller decides how many it keeps in flight.
     try {
         s.threads.reserve(max_requests);
-        for (uint32_t i = 0; i < max_requests; ++i) s.threads.emplace_back([&s] { s.run(); });
+        for (uint32_t i = 0; i < max_requests; ++i) s.threads.emplace_back([&s] { sys::run_anywhere(), s.run(); });
     } catch (const std::system_error& e) {
         return fail("cannot start the reader threads ({})", e.what());   // ~ReadQueue stops those that did start
     }

@@ -125,7 +125,12 @@ int main(int argc, char** argv) {
         const Case& c = cases[1];
         float* d = nullptr;
         const size_t bytes = c.input.size() * sizeof(float);
+#if FP4_SM80
+        if (cudaMalloc(&d, bytes) != cudaSuccess || cudaMemcpy(d, c.input.data(), bytes, cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaDeviceSynchronize() != cudaSuccess)
+#else
         if (cudaMalloc(&d, bytes) != cudaSuccess || cudaMemcpy(d, c.input.data(), bytes, cudaMemcpyHostToDevice) != cudaSuccess)
+#endif
             return std::printf("FAIL: device input buffer\n"), 1;
         auto tokens = t.encode(d, true, std::span<const Grid>(&c.grid, 1), s);
         std::vector<float> got(c.got.size());

@@ -2,11 +2,13 @@
 // completed block gets its piece table and one conversion kernel; a buffer is read into again once its kernel is
 // done. The buffers not in flight let the disk keep going while the GPU converts.
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <format>
 
 #include "src/load/convert.h"
+#include "src/load/fragment.h"
 #include "src/load/loader.h"
 #include "src/load/reader.h"
 
@@ -18,7 +20,15 @@ using Clock = std::chrono::steady_clock;
 double seconds(Clock::time_point a, Clock::time_point b) { return std::chrono::duration<double>(b - a).count(); }
 
 uint32_t gpu_layout(Layout l) {
-    return l == Layout::fp4_codes ? kFp4Codes : l == Layout::fp4_scales ? kFp4Scales : kAsStored;
+    switch (l) {
+    case Layout::fp4_codes: return kFp4Codes;
+    case Layout::fp4_scales: return kFp4Scales;
+    case Layout::fp4_codes_gate: return static_cast<uint32_t>(kFp4Codes) | static_cast<uint32_t>(kGateHalf);
+    case Layout::fp4_codes_up: return static_cast<uint32_t>(kFp4Codes) | static_cast<uint32_t>(kUpHalf);
+    case Layout::fp4_scales_gate: return static_cast<uint32_t>(kFp4Scales) | static_cast<uint32_t>(kGateHalf);
+    case Layout::fp4_scales_up: return static_cast<uint32_t>(kFp4Scales) | static_cast<uint32_t>(kUpHalf);
+    default: return kAsStored;
+    }
 }
 
 }  // namespace
@@ -45,7 +55,11 @@ Result<std::unique_ptr<Weights>> load(LoadPlan&& plan, gpu::Arena& arena, cudaSt
     // table), so a helper thread would not overlap it with the read loop's kernel launches: done here, first.
     for (Region& r : p.regions) {
         if (r.where != Where::mapped) continue;
-        auto span = arena.mapped(r.bytes, r.tag);
+        // NIBBLER_HUGE_PAGES=1: the experts in RAM in pages of 2 MiB. No gain where the processor computes them: 30.5 GB/s of weights
+        // against 30.2, the same tok/s (report 20261223-165952)
+        const char* const huge = std::getenv("NIBBLER_HUGE_PAGES");
+        const bool experts = p.expert_ram != UINT32_MAX && &r == &p.regions[p.expert_ram];
+        auto span = experts && huge && *huge == '1' ? arena.mapped_huge(r.bytes, r.tag) : arena.mapped(r.bytes, r.tag);
         if (!span) return std::unexpected(span.error());
         r.ptr = span->dev;
         r.host = span->host;
@@ -181,8 +195,9 @@ Result<std::unique_ptr<Weights>> load(LoadPlan&& plan, gpu::Arena& arena, cudaSt
                 ref.host = w->scale2_host_.data() + pl.offset / 4;
             } else if (pl.region == p.expert_input_scale) {
                 ref.host = w->input_scale_host_.data() + pl.offset / 4;
-            } else if (ref.info->bytes <= 4096 && (ref.info->dtype == model::DType::i64 || ref.info->dtype == model::DType::f32)) {
-                // small values the host needs (PLE hash constants, the n-gram scale)
+            } else if (ref.info->bytes <= 4096 && (ref.info->dtype == model::DType::i64 || ref.info->dtype == model::DType::f32 ||
+                                                     (ref.info->dtype == model::DType::bf16 && ref.info->bytes == 2))) {
+                // small values the host needs (PLE hash constants, the n-gram scale: f32 or one bf16)
                 std::vector<uint8_t>& v = w->constants_.emplace_back(ref.info->bytes);
                 FP4_CUDA(cudaMemcpy(v.data(), ref.ptr, v.size(), cudaMemcpyDeviceToHost));
                 ref.host = v.data();
@@ -219,13 +234,16 @@ ExpertLayer Weights::experts(int layer) const {
     x.intermediate = c.moe_intermediate;
     x.rows_gate_up = 2 * c.moe_intermediate;
     x.code_stride = 3ull * c.moe_intermediate * c.hidden / 2;
-    x.scale_stride = 3ull * c.moe_intermediate * c.hidden / 16;
+    const uint64_t gate_scales = frag_scale_bytes(c.moe_intermediate, static_cast<uint32_t>(c.hidden));
+    x.scale_stride = 2 * gate_scales + frag_scale_bytes(c.hidden, static_cast<uint32_t>(c.moe_intermediate));
     x.down_codes = 1ull * c.moe_intermediate * c.hidden;
-    x.down_scales = 1ull * c.moe_intermediate * c.hidden / 8;
+    x.down_scales = 2 * gate_scales;
     if (layer < 0 || layer >= c.layers) return x;
     const uint64_t first = static_cast<uint64_t>(layer) * c.experts;
-    x.codes = static_cast<const uint8_t*>(plan_.regions[plan_.expert_codes].ptr) + first * x.code_stride;
-    x.scales = static_cast<const uint8_t*>(plan_.regions[plan_.expert_scales].ptr) + first * x.scale_stride;
+    if (plan_.expert_codes != UINT32_MAX) {   // else blocks: LoadPlan::expert_card, expert_ram
+        x.codes = static_cast<const uint8_t*>(plan_.regions[plan_.expert_codes].ptr) + first * x.code_stride;
+        x.scales = static_cast<const uint8_t*>(plan_.regions[plan_.expert_scales].ptr) + first * x.scale_stride;
+    }
     x.scale2 = static_cast<const float*>(plan_.regions[plan_.expert_scale2].ptr) + first * 3;
     x.input_scale = static_cast<const float*>(plan_.regions[plan_.expert_input_scale].ptr) + first * 3;
     x.scale2_host = std::span<const float>(scale2_host_).subspan(first * 3, static_cast<size_t>(c.experts) * 3);

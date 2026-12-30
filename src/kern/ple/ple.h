@@ -14,16 +14,18 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "src/model/dims.h"
+
 namespace fp4::ple {
 
-inline constexpr int kHidden = 2048;
-inline constexpr int kWidth = 8192;       // 4 streams
+inline constexpr int kHidden = dims::kHidden;
+inline constexpr int kWidth = 4 * kHidden;   // 4 streams
 inline constexpr int kHeads = 16;         // 8 pair heads, 8 triple heads
-inline constexpr int kRowBytes = 128;     // one table row: 128 E4M3 values
+inline constexpr int kRowBytes = kHidden / kHeads;   // one table row: 128 (Flash-Next 160) E4M3 values
 inline constexpr int kMaxRows = 16;       // rows per gather() / mix() call (the M1 interface)
 inline constexpr int kMaxWindow = 32;     // rows per window call of mix_rows (one kernel, grid barrier)
 inline constexpr int32_t kEos = 248044;   // the id that cuts the context and stands for "before the start"
-inline constexpr uint64_t kTableRows = 160003584ull;   // the 128 shards joined in numeric order
+inline constexpr uint64_t kTableRows = dims::kNgramRows;   // the 128 shards joined in numeric order
 
 // From the checkpoint: layer_multipliers, ngram_heads_vocab_sizes, ngram_heads_offsets, weight_scale.
 struct Consts {

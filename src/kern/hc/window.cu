@@ -8,12 +8,18 @@
 //            pairs; CTA j: row j's injection weights
 //   phase 3  up product (warp = quad) on all lo rows; mixed
 // After the barrier the CTAs hand z and lo on as tagged words (one 64-bit store holds the value and the launch's
+#if FP4_SM80
+// tag, so a reader that sees the tag sees the value) instead of two more grid barriers.
+// The weights: 8.0 has no bulk copies and no mbarriers, so every thread copies its share of the W_down tile by cp.async
+// before the PDL wait (static data) and of the W_up tiles once the down product has released the region.
+#else
 // tag, so a reader that sees the tag sees the value): a gpu-scope fence waits until every bulk copy the SM has in
 // flight has landed, 3-10 us per grid barrier while the weights stream (README "Window kernel"). The one barrier
 // left comes early, while the W_down rows are still on their way, and costs nothing.
 // Thread kPump streams the weights by TMA with a bounded number of pieces in flight and pumps inside every wait (with
 // the whole 8.5 MB requested at once, every activation load queued behind it for ~15 us; a separate producer warp
 // would cap the registers at 96).
+#endif
 #include "src/kern/hc/common.cuh"
 
 namespace fp4::hc::detail {
@@ -26,6 +32,9 @@ constexpr int kRegion = kMaxQuads * 16 * kRank * 2;       // 90,112 B: W_down ti
 constexpr int kLoRows = 16;                               // lo rows 0..15 in their own buffer, gathered early
 constexpr int kSmLo = kRegion;                            // [16][256] bf16
 constexpr int kSmScale = kSmLo + kLoRows * kRank * 2;     // [32][4] f32 rsqrt(ms + eps)
+#if FP4_SM80
+constexpr int kSmem = kSmScale + kWin * 16;
+#else
 constexpr int kSmSent = kSmScale + kWin * 16;             // 16 sentinel slots of 16 B
 constexpr int kSmBar = kSmSent + 16 * 16;                 // mbarriers:
 constexpr int kBarDown = 0;                               //   16, one per W_down row
@@ -35,6 +44,7 @@ constexpr int kBarCta = 33;                               //   CTA barrier that 
 constexpr int kNumBars = 34;
 constexpr int kSmEpoch = kSmBar + kNumBars * 8;           // int: grid barrier passed (the pump thread watches it)
 constexpr int kSmem = kSmEpoch + 16;
+#endif
 static_assert(kSmem <= 101376, "shared memory per CTA");
 static_assert(16 * kSegMax * 2 <= kRegion, "W_down tile");
 static_assert((kWin - kLoRows) * kRank * 2 <= kRegion, "lo rows");
@@ -42,10 +52,14 @@ static_assert(16 * kMaxQuads * 256 <= kRegion - 4 * 1024 && (kWin - kLoRows) * k
               "E4: the tree's level-1 buffer lies above the W_up tiles and the lo rows");
 static_assert(15 * 4 * 1024 <= kRegion, "tree buffers");
 
+#if FP4_SM80
+constexpr int kP0Warps = 15;   // warps of phase 0 (rows j, j + 15, j + 30)
+#else
 constexpr int kInflight = 4;   // weight pieces (~5.5 KB) in flight per SM (README "Window kernel": 2 3 4 6 8 tried)
 constexpr int kItems = 32;     // 16 W_down rows, then 16 W_up pieces
 constexpr int kPump = 15 * 32; // the thread that streams the weights (warp 15: no phase 0 rows)
 constexpr int kP0Warps = 15;   // warps of phase 0
+#endif
 
 // Workspace (bytes). The barrier word at 0 is shared with the M1 kernel (never concurrent on one workspace); the
 // tagged words lie after the M1 kernel's data (< 64 KB), so no word it writes ever carries a valid tag. A tagged
@@ -175,8 +189,10 @@ __global__ void __launch_bounds__(kThreads, 1) window_kernel(const Read a, const
     uint64_t* zp = reinterpret_cast<uint64_t*>(ws + kWwZ);
     uint64_t* lo = reinterpret_cast<uint64_t*>(ws + kWwLo);
     float* s_sh = reinterpret_cast<float*>(sm + kSmScale);
+#if !FP4_SM80
     uint64_t* bars = reinterpret_cast<uint64_t*>(sm + kSmBar);
     volatile int* epoch = reinterpret_cast<volatile int*>(sm + kSmEpoch);
+#endif
     const bool inj = a.m.inject != nullptr;
 
     pdl_trigger();
@@ -189,13 +205,28 @@ __global__ void __launch_bounds__(kThreads, 1) window_kernel(const Read a, const
     const uint8_t* up8 = reinterpret_cast<const uint8_t*>(a.m.up);
     const int seg_bytes = (c1 - c0) * 64 * kB;   // one W_down row of the segment
     const int piece = nq * 256 * kB;             // a quarter of one stream's W_up rows of this CTA
+#if FP4_SM80
+    // ---- The weight copies: 16 equal pieces (W_down rows, then W_up quarters) end to end in the region, 16 bytes per
+    // cp.async, thread i the chunks i, i + kThreads, ..
+#else
     // ---- The weight stream (thread kPump): items 0..15 are the W_down rows (TMA into the region), 16..31 the W_up pieces
     // (L2 prefetch, then a 16-byte TMA load of the piece's last bytes whose completion says the piece is in L2);
     // kInflight items are in flight. Once the down product has released the region, each W_up piece goes there by
     // TMA as soon as its prefetch has landed (an L2 hit, so no long queue forms).
+#endif
     auto up_src = [&](int p) {   // piece p = (stream p / 4, quarter p % 4)
         return up8 + ((size_t)(p >> 2) * kHidden + 4 * q0) * kRank * kB + (size_t)(p & 3) * piece;
     };
+#if FP4_SM80
+    auto copy16 = [&](auto&& src, int bytes) {
+        const int per = bytes / 16;   // chunks per piece
+        for (int i = tid; i < 16 * per; i += kThreads) {
+            const int k = i / per;
+            cp_async16(sm + i * 16, src(k) + (size_t)(i - k * per) * 16);
+        }
+    };
+    auto down_src = [&](int k) { return down8 + ((size_t)(16 * T + k) * kWidth + 64 * c0) * kB; };
+#else
     auto issue = [&](int k) {
         if (k < 16) {
             mbar_expect_tx(&bars[kBarDown + k], seg_bytes);
@@ -263,6 +294,7 @@ __global__ void __launch_bounds__(kThreads, 1) window_kernel(const Read a, const
         for (int i = 0; i < kNumBars; ++i) mbar_init(&bars[i], i == kBarCta ? kWarps : 1);
         *epoch = 0;
     }
+#endif
     // The small weights of phases 0 and 3 into L2: this CTA's norm and injection slices, the gains of its quads.
     if (tid >= 64 && tid < 68) prefetch_l2(a.m.norm + (size_t)(tid - 64) * kHidden + (4 * q0 & ~7), nq * 8 + 16);
     if (tid == 68) prefetch_l2(a.m.norm + 8 * o0, (o1 - o0) * 16);
@@ -293,15 +325,24 @@ __global__ void __launch_bounds__(kThreads, 1) window_kernel(const Read a, const
         p0_g = __ldg(reinterpret_cast<const uint4*>(a.m.norm + p0_fi));
         if (inj) inject_load<E4>(a.m.inject, p0_fi, p0_inj);
     }
+#if FP4_SM80
+    copy16(down_src, seg_bytes);
+#else
     __syncthreads();
     if (tid == kPump)
         for (; issued < kInflight; ++issued) issue(issued);
+#endif
 
     pdl_wait();
     const int W = min(max(*reinterpret_cast<const volatile int32_t*>(a.nrows), 0), ncap);
+#if FP4_SM80
+    if (W == 0) {   // every CTA reads the same W, nobody waits for anybody; the issued copies must land first
+        cp_async_wait_all();
+#else
     if (W == 0) {   // every CTA reads the same W, nobody waits for anybody; the issued loads must land first
         if (tid == kPump)
             for (int k = 0; k < issued; ++k) mbar_wait(&bars[k], 0);
+#endif
         return;
     }
     // The launch's tag: CTA 0 counts the launch at its very end, after every CTA has read the count (it has seen
@@ -309,8 +350,12 @@ __global__ void __launch_bounds__(kThreads, 1) window_kernel(const Read a, const
     const uint32_t tag = *reinterpret_cast<const volatile uint32_t*>(gen) + 1;
     WT(1);
 
+#if FP4_SM80
+    // ---- Phase 0: this CTA's slice of every row (warp j < 15: rows j, j + 15, j + 30). Each warp loads all its rows' streams first, then computes. ----
+#else
     // ---- Phase 0: this CTA's slice of every row (warp j < 15: rows j, j + 15, j + 30; warp 15 holds the pump thread,
     // which keeps the weight stream going meanwhile). Each warp loads all its rows' streams first, then computes. ----
+#endif
     if (warp < kP0Warps) {
         constexpr int kPer = (kWin + kP0Warps - 1) / kP0Warps;   // 3
         float4 xa[kPer], xb[kPer];
@@ -348,7 +393,11 @@ __global__ void __launch_bounds__(kThreads, 1) window_kernel(const Read a, const
         }
     }
     WT(2);
+#if FP4_SM80
+    grid_sync(gbar);
+#else
     gsync();
+#endif
     WT(3);
     // The four scales of every row: the 12 slice partials of a stream in slice order (every CTA, for its lo share
     // and its mixed values).
@@ -366,10 +415,15 @@ __global__ void __launch_bounds__(kThreads, 1) window_kernel(const Read a, const
     }
 
     // ---- Phase 1: down product, warp = chain c0 + warp + 16 m, columns = rows in groups of 8. -----------------------
+#if FP4_SM80
+    cp_async_wait_all();
+    __syncthreads();   // every thread's copies of the W_down tile have landed
+#else
     if (tid == kPump)
         while (done < 16) pump();
     else
         for (int r = 0; r < 16; ++r) mbar_wait(&bars[kBarDown + r], 0);
+#endif
     WT(4);
     const int ng_live = (W + 7) >> 3;
     float acc[NG][2][4];
@@ -402,7 +456,9 @@ __global__ void __launch_bounds__(kThreads, 1) window_kernel(const Read a, const
                 }
             }
             const int p = (c >> 5) == (c0 >> 5) ? 0 : 1;
+#if !FP4_SM80
             if (tid == kPump) pump();
+#endif
 #pragma unroll
             for (int n = 0; n < NG; ++n) {
                 if (n < ng_live) {
@@ -415,7 +471,11 @@ __global__ void __launch_bounds__(kThreads, 1) window_kernel(const Read a, const
         }
     }
     WT(5);
+#if FP4_SM80
+    __syncthreads();   // the W_down tile is consumed: the region holds the warp tree now
+#else
     cta_sync();   // the W_down tile is consumed: the region holds the warp tree now
+#endif
     {
         // Warp partials in the fixed tree of the M1 kernel: (w + w8), then + (w4 ..), + (w2 ..), + (w1 ..). Each level
         // has its own buffer at the region's end ([h warps][NG][2 pieces][32 lanes], level 1 last), so one CTA barrier
@@ -430,7 +490,11 @@ __global__ void __launch_bounds__(kThreads, 1) window_kernel(const Read a, const
                     for (int p = 0; p < 2; ++p)
                         rh[(((warp - h) * NG + n) * 2 + p) * 32 + lane] =
                             make_float4(acc[n][p][0], acc[n][p][1], acc[n][p][2], acc[n][p][3]);
+#if FP4_SM80
+            __syncthreads();
+#else
             cta_sync();
+#endif
             if (warp < h)
 #pragma unroll
                 for (int n = 0; n < NG; ++n)
@@ -441,6 +505,11 @@ __global__ void __launch_bounds__(kThreads, 1) window_kernel(const Read a, const
                         acc[n][p][2] = __fadd_rn(acc[n][p][2], o.z), acc[n][p][3] = __fadd_rn(acc[n][p][3], o.w);
                     }
         }
+#if FP4_SM80
+        if constexpr (!E4) __syncthreads();   // BF16: the W_up tiles fill the whole region
+    }
+    copy16(up_src, piece);   // the region may take the W_up tiles
+#else
         if constexpr (!E4) cta_sync();   // BF16: the W_up tiles fill the whole region
     }
     if (tid == kPump) {   // the region may take the W_up tiles
@@ -449,6 +518,7 @@ __global__ void __launch_bounds__(kThreads, 1) window_kernel(const Read a, const
         region = true;
         pump();
     }
+#endif
     WT(6);
     if (warp == 0) {
         const int r = 16 * T + g;
@@ -531,10 +601,16 @@ __global__ void __launch_bounds__(kThreads, 1) window_kernel(const Read a, const
     WT(8);
     uint4 wu[4][4];
     float glo = 0.f, ghi = 0.f;
+#if FP4_SM80
+    cp_async_wait_all();
+    __syncthreads();   // the W_up tiles are in the region
+    if (act) {
+#else
     if (tid == kPump)
         while (!mbar_test(&bars[kBarUp], 0)) pump();
     if (act) {
         mbar_wait(&bars[kBarUp], 0);
+#endif
         WT(9);
         const uint8_t* r0 = sm + ((mc * nq + warp) * 4 + (g & 3)) * 256 * kB + 16 * kB * t;
         const uint8_t* r8 = r0 + 2 * 4 * piece;   // stream mc + 2
@@ -554,10 +630,17 @@ __global__ void __launch_bounds__(kThreads, 1) window_kernel(const Read a, const
         glo = gain(__ldg(a.m.norm + mc * kHidden + md)), ghi = gain(__ldg(a.m.norm + (mc + 2) * kHidden + md));
     }
     if (W > kLoRows) {
+#if FP4_SM80
+        __syncthreads();   // the W_up tiles are in registers: the region takes lo rows 16..31
+        gather_lo(reinterpret_cast<uint32_t*>(sm), kLoRows, W - kLoRows);
+    }
+    __syncthreads();
+#else
         cta_sync();   // the W_up tiles are in registers: the region takes lo rows 16..31
         gather_lo(reinterpret_cast<uint32_t*>(sm), kLoRows, W - kLoRows);
     }
     cta_sync();
+#endif
     WT(10);
     if (act) {
         // The column groups' mma chains side by side (chunk outer, group inner: each group's own order unchanged).

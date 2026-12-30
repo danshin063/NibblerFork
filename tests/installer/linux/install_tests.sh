@@ -72,7 +72,7 @@ echo "the Linux installer, bash $BASH_VERSION, $(uname -m)"
 
 # ---- Stand-ins on the PATH, and a HOME of the test's own --------------------------------------------------------------
 export HOME=$WORK/home
-unset XDG_CONFIG_HOME XDG_DATA_HOME
+unset XDG_CONFIG_HOME XDG_DATA_HOME NIBBLER_MODELS
 mkdir -p "$HOME" "$WORK/fakebin"
 export FAKE_LOG=$WORK/systemctl.log
 : > "$FAKE_LOG"
@@ -81,9 +81,20 @@ cat > "$WORK/fakebin/nvidia-smi" <<'EOF'
 #!/bin/bash
 # a GPU as nvidia-smi names one; FAKE_GPU and FAKE_CUDA for another machine
 case "$*" in
-    *--query-gpu=*) echo "${FAKE_GPU:-NVIDIA GB10, 12.1, 580.95.05}" ;;
+    *--query-gpu=*) echo "${FAKE_GPU:-NVIDIA CMP 170HX, 8.0, 580.95.05}" ;;
     *) echo "| NVIDIA-SMI 580.95.05    Driver Version: 580.95.05    CUDA Version: ${FAKE_CUDA:-13.5}     |" ;;
 esac
+EOF
+cat > "$WORK/fakebin/uname" <<'EOF'
+#!/bin/bash
+# the processor the package is for, whatever this test runs on
+if [ "$*" = -m ]; then echo "${FAKE_ARCH:-x86_64}"; else exec /usr/bin/uname "$@"; fi
+EOF
+cat > "$WORK/fakebin/ldconfig" <<'EOF'
+#!/bin/bash
+# a driver's library near the top of a list longer than a pipe holds
+echo '	libcuda.so.1 (libc6,x86-64) => /usr/lib/x86_64-linux-gnu/libcuda.so.1'
+for ((i = 0; i < 3000; i++)); do echo "	libfiller$i.so.1 (libc6,x86-64) => /usr/lib/x86_64-linux-gnu/libfiller$i.so.1"; done
 EOF
 cat > "$WORK/fakebin/systemctl" <<'EOF'
 #!/bin/bash
@@ -184,16 +195,25 @@ Q="'"                 # start-nibbler.sh --print-only puts such a path in single
 echo 'A: the checks of the machine'
 stop_hub
 FAKE_GPU='NVIDIA GeForce RTX 5090, 12.0, 580.95.05' run bash "$PKG/install.sh" --target "$A" --unattended --min-disk-gb 0.001 --min-ram-gb 1
-expect 'another GPU than the GB10 or N1X stops the install' '[ "$CODE" = 1 ] && has "$OUT" "[FAIL] NVIDIA GPU: found: NVIDIA GeForce RTX 5090 (12.0)"'
+expect 'another GPU than the CMP 170HX stops the install' '[ "$CODE" = 1 ] && has "$OUT" "[FAIL] NVIDIA GPU: found: NVIDIA GeForce RTX 5090 (12.0)"'
 expect 'and nothing was written' 'has "$OUT" "nothing was changed" && [ ! -e "$A" ]'
 FAKE_CUDA=12.9 run bash "$PKG/install.sh" --target "$A" --unattended --min-disk-gb 0.001 --min-ram-gb 1
 expect 'a driver for an older CUDA stops it too' '[ "$CODE" = 1 ] && has "$OUT" "[FAIL] NVIDIA driver: 580.95.05, CUDA 12.9" && [ ! -e "$A" ]'
 run bash "$PKG/install.sh" --target "$A" --unattended --min-disk-gb 0.001 --min-ram-gb 100000
-expect 'too little memory stops it; the line says where the GPU'"'"'s memory comes from' '[ "$CODE" = 1 ] && has "$OUT" "[FAIL] Memory:" && { has "$OUT" "no GPU memory share to set" || has "$OUT" "WSL:"; }'
+expect 'too little memory stops it; the line says what needs it' '[ "$CODE" = 1 ] && has "$OUT" "[FAIL] Memory:" && { has "$OUT" "sit on the card" || has "$OUT" "WSL:"; }'
 run bash "$PKG/install.sh" --target "$A" --unattended --min-ram-gb 1 --min-disk-gb 100000000
 expect 'too little disk space stops it' '[ "$CODE" = 1 ] && has "$OUT" "[FAIL] Free disk space:" && has "$OUT" "--target <folder>"'
 run bash "$PKG/install.sh" --help
 expect '--help prints the options' '[ "$CODE" = 0 ] && has "$OUT" "--model-dir" && has "$OUT" "NIBBLER_HF_BASE"'
+
+# A package built for the other GPU (package.json's "gpu") asks for that one's machine
+cp "$PKG/package.json" "$WORK/package.json.cmp"
+sed -i 's/"cuda": "13.5"/"cuda": "13.5", "gpu": "spark"/' "$PKG/package.json"
+run bash "$PKG/install.sh" --target "$A" --unattended --min-disk-gb 0.001 --min-ram-gb 1
+expect 'a Spark package refuses a CMP 170HX machine' '[ "$CODE" = 1 ] && has "$OUT" "[FAIL] Processor: x86_64" && has "$OUT" "[FAIL] NVIDIA GPU: found: NVIDIA CMP 170HX (8.0)" && [ ! -e "$A" ]'
+FAKE_ARCH=aarch64 FAKE_GPU='NVIDIA GB10, 12.1, 580.95.05' run bash "$PKG/install.sh" --target "$A" --unattended --min-ram-gb 1 --min-disk-gb 100000000
+expect 'and accepts a Spark' 'has "$OUT" "[ok]   Processor: aarch64" && has "$OUT" "[ok]   NVIDIA GPU: NVIDIA GB10, compute capability 12.1" && [ ! -e "$A" ]'
+cp "$WORK/package.json.cmp" "$PKG/package.json"
 
 # ---- B: a first install from the hub, with a download that breaks off ----------------------------------------------------
 echo 'B: a first install; the download of the shard breaks off after 1000 bytes'
@@ -203,9 +223,10 @@ expect 'the installer ends with 1 and names the file' '[ "$CODE" = 1 ] && has "$
 expect 'it says how to go on' 'has "$OUT" "curl stopped (exit 18) with 1000 of 11700 bytes; run the installer again to resume"'
 expect 'the part that came is kept' '[ "$(stat -c %s "$A/models/$CP/$SHARD.part")" = 1000 ] && [ ! -e "$A/models/$CP/$SHARD" ]'
 expect 'the other files are in place' 'same "$A/models/dflash2/model.safetensors" "$HUB/example/drafter/model.safetensors" && same "$A/models/$CP/tiktoken.model" "$NV/tiktoken.model"'
-expect 'the checks name the GPU; an older CUDA of the same generation is a warning' 'has "$OUT" "[ok]   NVIDIA GPU: NVIDIA GB10, compute capability 12.1" && has "$OUT" "[warn] NVIDIA driver: 580.95.05, CUDA 13.2"'
+expect 'the checks name the GPU; an older CUDA of the same generation is a warning' 'has "$OUT" "[ok]   NVIDIA GPU: NVIDIA CMP 170HX, compute capability 8.0" && has "$OUT" "[warn] NVIDIA driver: 580.95.05, CUDA 13.2"'
 expect 'the default checkpoint is NVIDIA' 'has "$OUT" "checkpoint NVIDIA (nvidia); another: install.sh --checkpoint <nvidia|radixark>"'
 install "$A"
+expect 'the driver library is found in a long ldconfig list' '! has "$OUT" "CUDA driver library"'
 expect 'the next run ends with 0' '[ "$CODE" = 0 ] && has "$OUT" "5 model files kept, 1 fetched"'
 expect 'it went on where the download stopped (a range request)' 'has "$OUT" "resume   $CP/$SHARD" && grep -q "GET /cdn/example/nvidia/$SHARD range=bytes=1000-" "$HUB_LOG"'
 expect 'the shard is whole and no .part is left' 'same "$A/models/$CP/$SHARD" "$NV/$SHARD" && [ ! -e "$A/models/$CP/$SHARD.part" ]'
@@ -447,6 +468,50 @@ run bash "$M/uninstall.sh" --unattended --remove-models
 expect 'with the checkpoint in the install folder, every checkpoint file goes' '[ "$CODE" = 0 ] && [ ! -e "$M" ]'
 run bash "$PKG/uninstall.sh" --target "$WORK/nothing" --unattended
 expect 'a folder without an installation is refused' '[ "$CODE" = 1 ] && has "$OUT" "No Nibbler installation in $WORK/nothing"'
+
+# ---- L: the models folder -----------------------------------------------------------------------------------------------------
+echo 'L: the models folder'
+start_hub "$HUB"
+L=$WORK/l L1="$WORK/models one" L2=$WORK/models-two
+install "$L" --models-dir "$L1"
+expect '--models-dir takes every model file' '[ "$CODE" = 0 ] && same "$L1/$CP/$SHARD" "$NV/$SHARD" && [ -f "$L1/dflash2/model.safetensors" ] && [ -f "$L1/.verified.json" ] && [ ! -e "$L/models" ] && [ "$(setting "$L" modelsDir)" = "$L1" ]'
+run bash "$L/start-nibbler.sh" --print-only
+expect 'the server is started with it' '[ "$CODE" = 0 ] && has "$OUT" "--models $Q$L1$Q"'
+stop_hub
+install "$L"
+expect 'a rerun keeps it' '[ "$CODE" = 0 ] && has "$OUT" "6 model files kept, 0 fetched" && [ "$(setting "$L" modelsDir)" = "$L1" ]'
+echo mine > "$L1/$CP/mine.safetensors"
+install "$L"
+expect 'a file of the user is named and stays' '[ "$CODE" = 0 ] && [ -f "$L1/$CP/mine.safetensors" ] && has "$OUT" "mine.safetensors is not part of this version"'
+NIBBLER_MODELS=$L2 install "$L"
+expect 'NIBBLER_MODELS moves it: copied without a download, the old folder stays' '[ "$CODE" = 0 ] && has "$OUT" "0 model files kept, 6 fetched" && same "$L2/$CP/$SHARD" "$NV/$SHARD" && same "$L1/$CP/$SHARD" "$NV/$SHARD" && [ "$(setting "$L" modelsDir)" = "$L2" ]'
+mv "$L2" "$L2-away"
+run bash "$L/start-nibbler.sh" --print-only
+expect 'a folder that is gone is named at the start' '[ "$CODE" = 1 ] && has "$OUT" "The models folder $L2 was not found"'
+mv "$L2-away" "$L2"
+run bash "$L/uninstall.sh" --unattended --remove-models
+expect 'the uninstaller leaves it' '[ "$CODE" = 0 ] && has "$OUT" "kept     the models folder $L2" && same "$L2/$CP/$SHARD" "$NV/$SHARD"'
+run bash "$PKG/install.sh" --unattended --min-disk-gb 0.001 --min-ram-gb 1 --models-dir /mnt/nibbler-test-no-such-drive/m
+expect 'a drive that is not mounted stops the install' '[ "$CODE" = 1 ] && has "$OUT" "[FAIL] Models folder:" && has "$OUT" "is not mounted" && [ ! -e /mnt/nibbler-test-no-such-drive ]'
+if [ ! -e /mnt/1tbm2ssd ]; then
+    run bash "$PKG/install.sh" --unattended --min-disk-gb 0.001 --min-ram-gb 1
+    expect 'without options the default folder is taken' 'has "$OUT" "Model files (45 GB) in /mnt/1tbm2ssd/NibblerModels"'
+fi
+
+# ---- M: a package in the project folder that built it ------------------------------------------------------------------------
+echo 'M: inside the project folder'
+start_hub "$HUB"
+P=$WORK/project P_PKG=$WORK/project/build/release/Nibbler-test
+mkdir -p "$P/tools" "$P/build/release" "$HOME/.local/share/nibbler"
+cp -r "$PKG" "$P_PKG"
+echo > "$P/build.sh"; echo > "$P/tools/cmp170hx.sh"
+echo > "$HOME/.local/share/nibbler/uninstall.sh"
+home_before=$(find "$HOME" | sort)
+run bash "$P_PKG/install.sh" --unattended --no-autostart --min-disk-gb 0.001 --min-ram-gb 1 --models-dir "$WORK/p-models"
+expect 'the program goes into the project folder' '[ "$CODE" = 0 ] && [ -x "$P/installed/bin/nibbler" ] && [ "$(setting "$P/installed" modelsDir)" = "$WORK/p-models" ] && same "$WORK/p-models/$CP/$SHARD" "$NV/$SHARD"'
+expect 'and nothing into the home folder' '[ "$(find "$HOME" | sort)" = "$home_before" ] && has "$OUT" "no service made"'
+expect 'an earlier installation there is named' 'has "$OUT" "An earlier installation is still in $HOME/.local/share/nibbler"'
+stop_hub
 
 echo "$CHECKS checks, $FAILS failed, $SECONDS s"
 if [ "$FAILS" -gt 0 ]; then exit 1; fi

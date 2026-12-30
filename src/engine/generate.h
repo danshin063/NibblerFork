@@ -136,6 +136,7 @@ private:
     int32_t drafts_[kDraftCount]{};
     float drafts_q_[kDraftCount]{};
     int stat_dstar_ = -1;               // NIBBLER_TRIM_STATS: the rule's own draft count (all drafts are offered)
+    int copy_rows_ = 0;                 // NIBBLER_COPY_ROWS=2..32 (to measure): rows of a copy round at most, 0: no limit
     int wide_ = 0;                      // Core::wide_rows(): rows a wide copy round may have (0: off)
     bool confirmed_ = false;            // the last round was a lookup round that kept all of >= kConfirmDrafts drafts
     bool plan_confirmed_ = false;       // the round in flight judged its lookup drafts by the confirmed class
@@ -162,6 +163,7 @@ private:
     std::vector<int32_t> forced_;
     size_t forced_at_ = 0;
     bool forced_round_ = false;         // the round in flight is a forced one (plan -> finish)
+    bool watch_ = true;                 // rounds without a copy also teach policy_ (NIBBLER_COPY_WATCH=0: not)
     std::vector<int32_t> think_stops_;  // </think> + the request's stop ids: the device stops at </think> when
                                         // `after` must follow it
     int think_cap() const;

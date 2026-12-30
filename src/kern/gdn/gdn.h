@@ -9,14 +9,17 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "src/model/dims.h"
+
 namespace fp4::gdn {
 
-// Model sizes (spec 02 section 2). Head pairing in checkpoint order: value head h uses key head h / 2.
-inline constexpr int kHeads = 32;         // value heads
+// Model sizes (spec 02 section 2; the comments give Qwen4's). Head pairing in checkpoint order: value head h uses key head
+// h / 2 (Flash-Next, 48 value heads: h / 3).
+inline constexpr int kHeads = dims::kGdnValueHeads;   // value heads: 32
 inline constexpr int kKeyHeads = 16;
 inline constexpr int kDim = 128;          // width of a key head and of a value head
-inline constexpr int kQkv = 8192;         // channels of in_proj_qkv: q [16][128] | k [16][128] | v [32][128]
-inline constexpr int kValue = 4096;       // 32 x 128: width of z and of the output r
+inline constexpr int kQkv = (2 * kKeyHeads + kHeads) * kDim;   // 8192 channels of in_proj_qkv: q [16][128] | k [16][128] | v [32][128]
+inline constexpr int kValue = kHeads * kDim;   // 4096 = 32 x 128: width of z and of the output r
 inline constexpr int kTaps = 4;
 
 // State of one layer for one slot (spec 02 5.1), f32: S[h][i][j] (i key dim, j value dim), then hist[3][8192] =
@@ -107,6 +110,11 @@ struct Layer {
     // stores S after row k - 1 and the hist of the three rows before row k here (the same bits a chunk that ended
     // after row k - 1 leaves in the state). nullptr: Slot::snap is ignored.
     float* snap = nullptr;
+    // Optional (chunk mode, GA100 only): scratch [rows][4096] at stride ld_o for the raw recurrence output o. Set: the
+    // scan runs in parts over all SMs and a kernel of its own makes r (README "The scan in parts"; the same bits), and
+    // the progress words `done` go to kRowsDone at once at its end.
+    float* o_rows = nullptr;
+    int ld_o = 0;
 };
 
 // Launches. All kernels are graph-capturable, allocate nothing, use PDL (launch_dependents at the start, wait before

@@ -34,15 +34,28 @@ constexpr int kChunks = (kDraftWindow - 1 + kKeyChunk - 1) / kKeyChunk + 1;   //
 constexpr int kPartStride = 132;                                 // m, l, o[128], 2 pad
 constexpr int kVocab = kHeadVocab;
 constexpr float kEps = 1e-6f;
-constexpr int kCellElems = 2 * kDraftKvHeads * D;                // 512 bf16 per layer and position
-constexpr int kQkv = N + 512;                                    // row of the fused q | k | v product (NVFP4)
+// Widths that follow from the drafter's shape (in brackets: Qwen4 | Qwen3.8-Flash-Next)
+constexpr int kNT = N / 8;                                       // threads of a CTA that holds one row, 8 channels each (256 | 320)
+constexpr int kQW = kDraftHeads * D, kVW = kDraftKvHeads * D;    // a row's queries (2048 | 4096), its keys or values (256 | 1024)
+constexpr int kCG = N / 16, kDW = 4 * kCG;                       // conv groups (128 | 160), a row's kernel deltas (512 | 640)
+constexpr int kHQ = kDraftHeads / kDraftKvHeads, kQN = B * kHQ;  // query heads per kv head (8 | 4), a block's queries per kv head (64 | 32)
+constexpr int kMergeWarps = 16, kMergeParts = kDraftHeads / kMergeWarps;       // attn_merge_kernel: heads per CTA, CTAs per row
+constexpr int kPrepParts = (kDraftHeads + kDraftKvHeads + 31) / 32, kPrepWarps = (kDraftHeads + kDraftKvHeads) / kPrepParts;
+constexpr int kKvLd = 2 * kDraftLayers * kVW;                    // a commit row's keys and values of all layers (2560 | 10240)
+constexpr int kCellElems = 2 * kVW;                              // bf16 per layer and position (512 | 2048)
+constexpr int kQkv = kQW + 2 * kVW;                              // row of the fused q | k | v product (NVFP4)
+static_assert(N % 256 == 0 && kNT % 32 == 0 && kNT / 32 <= 16 && kQN % 16 == 0 && (kDraftHeads + kDraftKvHeads) % kPrepParts == 0);
 constexpr int kRowsCounters = 256;                               // draft_prod_rows: one per 8 tiles (gate|up: 96)
 
 // ---------------------------------------------------------------------------------------------- scratch layout
 struct Layout {
     size_t cnt, r, a, dA, a1, q, kraw, vraw, Q, kvb, part, att, o, m, dM, m1, gt, up, sg, f, h, h7, g, logits, argmax,
         mx, lse, tid, tlogit, tlogprob, sid, sval, slp, qkv, head, lattice, path, ce, cc, ckv, a16, a1_16, att16, m16, m1_16, sg16, h7_16, c16,
+#if FP4_SM80
+        h7h, xid, xn, xz, rope, hot, total;
+#else
         h7h, xid, xn, xz, rope, total;
+#endif
     int slots, rows;          // capacity: slots of a pass and their 8 rows each
 };
 constexpr size_t al(size_t x) { return (x + 255) & ~size_t(255); }
@@ -54,22 +67,22 @@ Layout layout(int slots) {
     const int kMaxRows = L.rows, kMaxRows7 = slots * kDraftDrafts;
     size_t o = 0;
     auto put = [&](size_t& f, size_t bytes) { f = o; o = al(o + bytes); };
-    const size_t row = size_t(kMaxRows) * N * 4;
+    const size_t row = size_t(kMaxRows) * N * 4, qrow = size_t(kMaxRows) * kQW * 4;
     put(L.cnt, 64 + 4 * kRowsCounters);   // the counts below, then draft_prod_rows' counters (cnt + 16)
     put(L.r, row);
     put(L.a, row);
-    put(L.dA, size_t(kMaxRows) * 512 * 4);
+    put(L.dA, size_t(kMaxRows) * kDW * 4);
     put(L.a1, row * kDraftLayers);
-    put(L.q, row);
-    put(L.kraw, size_t(kMaxRows) * 256 * 4);
-    put(L.vraw, size_t(kMaxRows) * 256 * 4);
-    put(L.Q, row * kDraftLayers);
-    put(L.kvb, size_t(kMaxRows) * 512 * 2);
-    put(L.part, size_t(slots) * kDraftKvHeads * kChunks * 64 * kPartStride * 4);
-    put(L.att, row * kDraftLayers);
+    put(L.q, qrow);
+    put(L.kraw, size_t(kMaxRows) * kVW * 4);
+    put(L.vraw, size_t(kMaxRows) * kVW * 4);
+    put(L.Q, qrow * kDraftLayers);
+    put(L.kvb, size_t(kMaxRows) * kCellElems * 2);
+    put(L.part, size_t(slots) * kDraftKvHeads * kChunks * kQN * kPartStride * 4);
+    put(L.att, qrow * kDraftLayers);
     put(L.o, row);
     put(L.m, row);
-    put(L.dM, size_t(kMaxRows) * 512 * 4);
+    put(L.dM, size_t(kMaxRows) * kDW * 4);
     put(L.gt, size_t(kMaxRows) * kDraftFF * 4);
     put(L.up, size_t(kMaxRows) * kDraftFF * 4);
     put(L.f, row);
@@ -92,11 +105,11 @@ Layout layout(int slots) {
     put(L.path, size_t(kMaxRows7) * kDraftCand * 4);
     put(L.ce, size_t(kDraftMaxCommit) * N * 4);
     put(L.cc, size_t(kDraftMaxCommit) * N * 4);
-    put(L.ckv, size_t(kDraftMaxCommit) * 10 * 256 * 4);
+    put(L.ckv, size_t(kDraftMaxCommit) * kKvLd * 4);
     const size_t row16 = size_t(kMaxRows) * N * 2;   // BF16 copies of every product input (XFmt::x16)
     put(L.a16, row16);
     put(L.a1_16, row16);
-    put(L.att16, row16);
+    put(L.att16, qrow / 2);
     put(L.m16, row16);
     put(L.m1_16, row16);
     put(L.sg16, size_t(kMaxRows) * kDraftFF * 2);
@@ -107,7 +120,12 @@ Layout layout(int slots) {
     put(L.xn, size_t(kMaxRows7) * 4);
     put(L.xz, size_t(kMaxRows7) * kDraftExtra * 4);
     put(L.rope, size_t(kMaxRows) * 128 * 4);         // RoPE (cos | sin) of each block row's position: embed_norm_kernel
-    L.total = o;
+#if FP4_SM80
+    put(L.hot, draft_hot_work_bytes(kMaxRows7));      // the hot screen's local bests: hot_local_kernel -> hot_rank_kernel
+#endif
+    // draft_compress stacks and quantises the largest matrix (gate | up, fc) here before a one-slot pass would need as much
+    constexpr size_t kStage = std::max(size_t(2) * kDraftFF * N, size_t(N) * kDraftTapWidth);
+    L.total = std::max(o, al(kStage / 2 + kStage / 16 + 4));
     return L;
 }
 
@@ -137,13 +155,15 @@ __device__ __forceinline__ float warp_max(float v) {
     for (int o = 16; o >= 1; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
     return v;
 }
-// Sum over the 256 threads of a CTA: warp butterflies, then ((w0 + w1) + (w2 + w3)) + ((w4 + w5) + (w6 + w7)).
-__device__ __forceinline__ float block_sum256(float v, float* red) {
+// Sum over the kNT threads of a CTA: warp butterflies, then ((w0 + w1) + (w2 + w3)) + ((w4 + w5) + (w6 + w7)), then + (w8 + w9) if any.
+__device__ __forceinline__ float block_sum(float v, float* red) {
     v = warp_sum(v);
     if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = v;
     __syncthreads();
-    const float t = __fadd_rn(__fadd_rn(__fadd_rn(red[0], red[1]), __fadd_rn(red[2], red[3])),
-                              __fadd_rn(__fadd_rn(red[4], red[5]), __fadd_rn(red[6], red[7])));
+    float t = __fadd_rn(__fadd_rn(__fadd_rn(red[0], red[1]), __fadd_rn(red[2], red[3])),
+                        __fadd_rn(__fadd_rn(red[4], red[5]), __fadd_rn(red[6], red[7])));
+#pragma unroll
+    for (int w = 8; w + 1 < kNT / 32; w += 2) t = __fadd_rn(t, __fadd_rn(red[w], red[w + 1]));
     __syncthreads();
     return t;
 }
@@ -193,7 +213,7 @@ __device__ __forceinline__ void rms_row(const float (&x)[8], const float (&wv)[8
     float ss = 0.f;
 #pragma unroll
     for (int j = 0; j < 8; ++j) ss = __fmaf_rn(x[j], x[j], ss);
-    const float inv = inv_rms(block_sum256(ss, red), float(N));
+    const float inv = inv_rms(block_sum(ss, red), float(N));
     float y[8];
 #pragma unroll
     for (int j = 0; j < 8; ++j) y[j] = __fmul_rn(__fmul_rn(x[j], inv), wv[j]);
@@ -214,9 +234,9 @@ __device__ __forceinline__ void rope_entry(int pos, const Theta& th, float* cs, 
 }
 
 // ---------------------------------------------------------------------------------------------- commit kernels
-__global__ void __launch_bounds__(256) commit_norm_kernel(const float* e, float* c, uint16_t* c16, const uint16_t* w,
+__global__ void __launch_bounds__(kNT) commit_norm_kernel(const float* e, float* c, uint16_t* c16, const uint16_t* w,
                                                           int ncap, const int* n_live, bool f16) {
-    __shared__ float red[8];
+    __shared__ float red[kNT / 32];
     pdl_trigger();
     float wv[8];
     ld8bf(w + threadIdx.x * 8, wv);
@@ -229,7 +249,7 @@ __global__ void __launch_bounds__(256) commit_norm_kernel(const float* e, float*
 }
 
 struct CommitStore {
-    const float* kv;          // [row][10][256]: layer l: k at 2l, v at 2l + 1
+    const float* kv;          // [row][10][kVW]: layer l: k at 2l, v at 2l + 1
     const DraftCommitRow* rows;
     const int* n_live;
     const int* ring_end;
@@ -239,7 +259,7 @@ struct CommitStore {
     int ncap;
     Theta th;
 };
-// One CTA per row, 10 warps: warp w = (layer w / 2, kv head w % 2) norms and rotates a key; all threads round the
+// One CTA per row, 10 warps: warp w norms and rotates the keys w, w + 10, .. of the (layer, kv head) pairs; all threads round the
 // values. The tag is written last, after every cell of the position.
 __global__ void __launch_bounds__(320) commit_store_kernel(const CommitStore a) {
     __shared__ float cs[128];
@@ -253,10 +273,10 @@ __global__ void __launch_bounds__(320) commit_store_kernel(const CommitStore a) 
     if (tid < 64) rope_entry(cr.pos, a.th, cs, tid);
     __syncthreads();
     const int cell = cr.pos % RC;
-    const float* kvr = a.kv + size_t(row) * 2560;
-    {
-        const int l = warp >> 1, g = warp & 1;
-        const float* k = kvr + 2 * l * 256 + g * 128;
+    const float* kvr = a.kv + size_t(row) * kKvLd;
+    for (int hw = warp; hw < kDraftLayers * kDraftKvHeads; hw += 10) {
+        const int l = hw / kDraftKvHeads, g = hw % kDraftKvHeads;
+        const float* k = kvr + 2 * l * kVW + g * D;
         float x[4];
 #pragma unroll
         for (int j = 0; j < 4; ++j) x[j] = __ldcg(k + lane + 32 * j);
@@ -267,7 +287,7 @@ __global__ void __launch_bounds__(320) commit_store_kernel(const CommitStore a) 
         float xn[4];
 #pragma unroll
         for (int j = 0; j < 4; ++j) xn[j] = __fmul_rn(__fmul_rn(x[j], inv), bf(a.k_norm[l][lane + 32 * j]));
-        uint16_t* dst = a.ring_kv + (size_t(cr.ring * kDraftLayers + l) * RC + cell) * kCellElems + g * 128;
+        uint16_t* dst = a.ring_kv + (size_t(cr.ring * kDraftLayers + l) * RC + cell) * kCellElems + g * D;
 #pragma unroll
         for (int j = 0; j < 2; ++j) {   // pairs (d, d + 64), d = lane + 32 j
             const int d = lane + 32 * j;
@@ -278,10 +298,10 @@ __global__ void __launch_bounds__(320) commit_store_kernel(const CommitStore a) 
             dst[d + 64] = to_bf(y2);
         }
     }
-    for (int i = tid; i < kDraftLayers * 256; i += 320) {
-        const int l = i >> 8, j = i & 255;
-        a.ring_kv[(size_t(cr.ring * kDraftLayers + l) * RC + cell) * kCellElems + 256 + j] =
-            to_bf(__ldcg(kvr + (2 * l + 1) * 256 + j));
+    for (int i = tid; i < kDraftLayers * kVW; i += 320) {
+        const int l = i / kVW, j = i % kVW;
+        a.ring_kv[(size_t(cr.ring * kDraftLayers + l) * RC + cell) * kCellElems + kVW + j] =
+            to_bf(__ldcg(kvr + (2 * l + 1) * kVW + j));
     }
     __syncthreads();
     if (tid == 0) {
@@ -293,10 +313,10 @@ __global__ void __launch_bounds__(320) commit_store_kernel(const CommitStore a) 
 // ---------------------------------------------------------------------------------------------- block kernels
 // B0 + B1 of layer 0: the anchor's and the mask's embedding rows (unscaled), r = x, a = rms(x). Also the pass's
 // live counts, and the RoPE table of the row's position for all 5 layers (rope[row][cos 64 | sin 64]). One CTA per row.
-__global__ void __launch_bounds__(256) embed_norm_kernel(const DraftSlot* slots, int ncap, const int* n_live,
+__global__ void __launch_bounds__(kNT) embed_norm_kernel(const DraftSlot* slots, int ncap, const int* n_live,
                                                          const uint16_t* embed, const uint16_t* w, float* r, float* a,
                                                          uint16_t* a16, int* cnt, bool f16, float* rope, const Theta th) {
-    __shared__ float red[8];
+    __shared__ float red[kNT / 32];
     pdl_trigger();
     float wv[8];
     ld8bf(w + threadIdx.x * 8, wv);
@@ -343,8 +363,8 @@ __device__ __forceinline__ void conv_base(const ConvNorm& a, float (&b0)[8], flo
 __device__ __forceinline__ void conv8(const ConvNorm& a, int row, const float (&b0)[8], const float (&b1)[8],
                                       float (&y)[8]) {
     const int i = row % B, c0 = threadIdx.x * 8, grp = c0 >> 4;
-    const float d0 = __ldcg(a.d + size_t(row) * 512 + a.side * 256 + grp);
-    const float d1 = __ldcg(a.d + size_t(row) * 512 + a.side * 256 + 128 + grp);
+    const float d0 = __ldcg(a.d + size_t(row) * kDW + a.side * 2 * kCG + grp);
+    const float d1 = __ldcg(a.d + size_t(row) * kDW + a.side * 2 * kCG + kCG + grp);
     float x[8], xp[8];
     ld8(a.x + size_t(row) * N + c0, x);
     if (i > 0) ld8(a.x + size_t(row - 1) * N + c0, xp);
@@ -355,8 +375,8 @@ __device__ __forceinline__ void conv8(const ConvNorm& a, int row, const float (&
     }
 }
 // conv (B9 / B14) + residual add + norm (B10 / next layer's B1 / B15). One CTA per row.
-__global__ void __launch_bounds__(256) conv_addnorm_kernel(const ConvNorm a) {
-    __shared__ float red[8];
+__global__ void __launch_bounds__(kNT) conv_addnorm_kernel(const ConvNorm a) {
+    __shared__ float red[kNT / 32];
     pdl_trigger();
     float b0[8], b1[8], wv[8];
     conv_base(a, b0, b1);
@@ -382,7 +402,7 @@ __global__ void __launch_bounds__(256) conv_addnorm_kernel(const ConvNorm a) {
     }
 }
 // conv on the input side (B3, B12). One CTA per row.
-__global__ void __launch_bounds__(256) conv_kernel(const ConvNorm a) {
+__global__ void __launch_bounds__(kNT) conv_kernel(const ConvNorm a) {
     pdl_trigger();
     float b0[8], b1[8];
     conv_base(a, b0, b1);
@@ -406,7 +426,7 @@ struct QkPrep {
     float* Q;                 // [R][2048] f32
     uint16_t* kvb;            // [R][K 256 | V 256] bf16
     const float* rope;        // [R][cos 64 | sin 64] (embed_norm_kernel)
-    int ldq = N, ldkv = 256;
+    int ldq = kQW, ldkv = kVW;
 };
 // One head of 128 (one warp, lane holds dims lane + 32 j): per-head norm (weights wn of the same dims), then RoPE with
 // the position's table cs (pairs d, d + 64). y[j] = the result at dim lane + 32 j.
@@ -427,12 +447,12 @@ __device__ __forceinline__ void head_prep(const float (&x)[4], const float (&wn)
         y[j + 2] = __fadd_rn(__fmul_rn(xn[j + 2], c), __fmul_rn(xn[j], s));
     }
 }
-// B5 + B6: per-head norm and RoPE at the row's position. Warps 0..15: query heads, 16..17: key heads; all threads
+// B5 + B6: per-head norm and RoPE at the row's position. A warp per head, the query heads first, over kPrepParts CTAs; all threads
 // round the values to BF16. (The tensor-core attention does this itself: attn_tc_kernel.)
-__global__ void __launch_bounds__(576) qk_prep_kernel(const QkPrep a) {
+__global__ void __launch_bounds__(kPrepWarps * 32) qk_prep_kernel(const QkPrep a) {
     __shared__ float cs[128];
     pdl_trigger();
-    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int tid = threadIdx.x, lane = tid & 31, warp = blockIdx.y * kPrepWarps + (tid >> 5);
     const bool isq = warp < kDraftHeads;
     const uint16_t* w = isq ? a.q_norm : a.k_norm;
     float wn[4];
@@ -442,7 +462,7 @@ __global__ void __launch_bounds__(576) qk_prep_kernel(const QkPrep a) {
     const int row = blockIdx.x;
     if (row >= a.cnt[0]) return;
     if (tid < 128) cs[tid] = __ldcg(a.rope + size_t(row) * 128 + tid);
-    const float* src = isq ? a.q + size_t(row) * a.ldq + warp * D : a.k + size_t(row) * a.ldkv + (warp - 16) * D;
+    const float* src = isq ? a.q + size_t(row) * a.ldq + warp * D : a.k + size_t(row) * a.ldkv + (warp - kDraftHeads) * D;
     float x[4], y[4];
 #pragma unroll
     for (int j = 0; j < 4; ++j) x[j] = __ldcg(src + lane + 32 * j);
@@ -450,10 +470,11 @@ __global__ void __launch_bounds__(576) qk_prep_kernel(const QkPrep a) {
     head_prep(x, wn, cs, y);
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-        if (isq) a.Q[size_t(row) * N + warp * D + lane + 32 * j] = y[j];
-        else a.kvb[size_t(row) * 512 + (warp - 16) * D + lane + 32 * j] = to_bf(y[j]);
+        if (isq) a.Q[size_t(row) * kQW + warp * D + lane + 32 * j] = y[j];
+        else a.kvb[size_t(row) * kCellElems + (warp - kDraftHeads) * D + lane + 32 * j] = to_bf(y[j]);
     }
-    if (tid < 256) a.kvb[size_t(row) * 512 + 256 + tid] = to_bf(__ldcg(a.v + size_t(row) * a.ldkv + tid));
+    if (const int e = blockIdx.y * kPrepWarps * 32 + tid; e < kVW)
+        a.kvb[size_t(row) * kCellElems + kVW + e] = to_bf(__ldcg(a.v + size_t(row) * a.ldkv + e));
 }
 
 // The context keys a slot's block reads: positions j0 .. p - 1, cut into chunks at multiples of kKeyChunk.
@@ -483,19 +504,19 @@ struct Attn {
     uint16_t* att16;          // [R][2048] the same, BF16 (o_proj's input, design A1 rounding); f16 if f16
     bool f16 = false;
 };
-// B7, context part: one CTA per (slot, kv head g, chunk of 64 positions). Its 64 queries are (row i, head 8 g + hh),
-// query index i * 8 + hh. Partial softmax per query over the chunk's valid keys: max m, l = sum of exp(s - m) in
+// B7, context part: one CTA per (slot, kv head g, chunk of 64 positions). Its kQN queries are (row i, head kHQ g + hh),
+// query index i * kHQ + hh. Partial softmax per query over the chunk's valid keys: max m, l = sum of exp(s - m) in
 // position order, o = sum of exp(s - m) v in position order. Each score is one f32 FMA chain over d = 0..127.
 // Shared rows are padded (Q 132 floats, K/V 136 bf16, P 68 floats) so the threads of a warp hit distinct banks.
 // P reuses the keys' space (68.6 KB in all: 3 CTAs per SM). 32 keys per CTA was measured slower: 2,211 against
 // 2,105 us per 1-slot block, 3,264 against 2,892 us for 4 slots.
 constexpr int kQS = 132, kKS = 136, kPS = kKeyChunk + 4, kKK = kKeyChunk / 8;
-static_assert(64 * kPS * 4 == kKeyChunk * kKS * 2, "P must fit the keys' space");
-constexpr size_t kAttnSmem = size_t(64) * kQS * 4 + 2 * size_t(kKeyChunk) * kKS * 2;
-__global__ void __launch_bounds__(256) attn_chunk_kernel(const Attn a) {
+static_assert(kQN * kPS * 4 <= kKeyChunk * kKS * 2, "P must fit the keys' space");
+constexpr size_t kAttnSmem = size_t(kQN) * kQS * 4 + 2 * size_t(kKeyChunk) * kKS * 2;
+__global__ void __launch_bounds__(4 * kQN) attn_chunk_kernel(const Attn a) {
     extern __shared__ __align__(16) uint8_t sm[];
-    float* Qs = reinterpret_cast<float*>(sm);                       // [64][kQS]
-    uint16_t* Ks = reinterpret_cast<uint16_t*>(sm + 64 * kQS * 4);  // [kKeyChunk][kKS]; later P [64 q][kPS] f32
+    float* Qs = reinterpret_cast<float*>(sm);                       // [kQN][kQS]
+    uint16_t* Ks = reinterpret_cast<uint16_t*>(sm + kQN * kQS * 4);  // [kKeyChunk][kKS]; later P [kQN q][kPS] f32
     uint16_t* Vs = Ks + kKeyChunk * kKS;                            // [kKeyChunk][kKS]
     float* P = reinterpret_cast<float*>(Ks);
     __shared__ int ok[kKeyChunk];
@@ -508,19 +529,19 @@ __global__ void __launch_bounds__(256) attn_chunk_kernel(const Attn a) {
     if (z >= cx.nch) return;
     const int kb = max(cx.j0, (cx.c0 + z) * kKeyChunk), ke = min(sl.pos, (cx.c0 + z + 1) * kKeyChunk);
     const int tid = threadIdx.x;
-    for (int i = tid; i < 64 * 32; i += 256) {
+    for (int i = tid; i < kQN * 32; i += 4 * kQN) {
         const int qi = i >> 5, d4 = (i & 31) * 4;
-        const int row = s * B + (qi >> 3), h = g * 8 + (qi & 7);
+        const int row = s * B + qi / kHQ, h = g * kHQ + qi % kHQ;
         *reinterpret_cast<float4*>(Qs + qi * kQS + d4) =
-            __ldcg(reinterpret_cast<const float4*>(a.Q + size_t(row) * N + h * D + d4));
+            __ldcg(reinterpret_cast<const float4*>(a.Q + size_t(row) * kQW + h * D + d4));
     }
     // keys and values of positions kb + k, k < ke - kb; cells whose tag is not their position are invalid
     const uint16_t* base = a.ring_kv + size_t(sl.ring * kDraftLayers + a.layer) * RC * kCellElems;
-    for (int i = tid; i < kKeyChunk * 16 * 2; i += 256) {
+    for (int i = tid; i < kKeyChunk * 16 * 2; i += 4 * kQN) {
         const int k = i >> 5, part = (i >> 4) & 1, c8 = (i & 15) * 8;
         const int j = kb + k;
         uint4 v = make_uint4(0, 0, 0, 0);
-        if (j < ke) v = *reinterpret_cast<const uint4*>(base + size_t(j % RC) * kCellElems + part * 256 + g * D + c8);
+        if (j < ke) v = *reinterpret_cast<const uint4*>(base + size_t(j % RC) * kCellElems + part * kVW + g * D + c8);
         *reinterpret_cast<uint4*>((part ? Vs : Ks) + k * kKS + c8) = v;
     }
     if (tid < kKeyChunk) {
@@ -529,7 +550,7 @@ __global__ void __launch_bounds__(256) attn_chunk_kernel(const Attn a) {
     }
     __syncthreads();
     // scores: thread -> queries 2 qp, 2 qp + 1 (same row), keys kg + 8 kk
-    const int qp = tid >> 3, kg = tid & 7, q0 = 2 * qp, i = qp >> 2;
+    const int qp = tid >> 3, kg = tid & 7, q0 = 2 * qp, i = q0 / kHQ;
     const int lowi = max(sl.lo, sl.pos + i - (kDraftWindow - 1));   // row i's own lower bound
     float s0[kKK], s1[kKK];
 #pragma unroll
@@ -569,7 +590,7 @@ __global__ void __launch_bounds__(256) attn_chunk_kernel(const Attn a) {
         P[(q0 + 1) * kPS + k] = s1[kk] == -INFINITY ? 0.f : expf(__fsub_rn(s1[kk], m1));
     }
     __syncthreads();
-    float* outb = a.part + (size_t(s * kDraftKvHeads + g) * kChunks + z) * 64 * kPartStride;
+    float* outb = a.part + (size_t(s * kDraftKvHeads + g) * kChunks + z) * kQN * kPartStride;
     if (kg < 2) {
         const int q = q0 + kg;
         float l = 0.f;
@@ -599,7 +620,7 @@ __global__ void __launch_bounds__(256) attn_chunk_kernel(const Attn a) {
 // out[2], out[3] are padding; o starts at out[4] so it is 16-byte aligned.
 
 // B7, context part on tensor cores (DraftModel::tc_attn): one CTA per (slot, kv head g, chunk of 128 key positions),
-// 4 warps, warp w = queries 16 w .. 16 w + 15 (rows 2 w, 2 w + 1); partial results in attn_chunk_kernel's layout,
+// kTcWarps warps, warp w = queries 16 w .. 16 w + 15 (kTcRows block rows); partial results in attn_chunk_kernel's layout,
 // merged by attn_merge_kernel<kTcChunk>. Q, K, V and P in f16 (K and V converted from the BF16 cells), f32 accumulate
 // (mma.m16n8k16): S = Q K^T over the 128 keys at once, the chunk's softmax in registers, O = P V with P straight from
 // the S fragments and V's fragments by ldmatrix.trans. Fixed orders: a slot's results depend only on its own rows and
@@ -610,21 +631,23 @@ __global__ void __launch_bounds__(256) attn_chunk_kernel(const Attn a) {
 // (they run even when the slot has no context). The chunk's tags and the first half of its cells are loaded before
 // that work, the second half after it, so their latency overlaps it.
 constexpr int kTcChunk = 128, kTcS = 136;   // keys per CTA; f16 row stride of K, V and Q in shared memory
-constexpr size_t kTcSmem = size_t(2) * kTcChunk * kTcS * 2 + size_t(64) * kTcS * 2;
+constexpr size_t kTcSmem = size_t(2) * kTcChunk * kTcS * 2 + size_t(kQN) * kTcS * 2;
+constexpr int kTcWarps = kQN / 16, kTcT = 32 * kTcWarps, kTcRows = B / kTcWarps;   // warps, threads, block rows per warp (4, 128, 2 | 2, 64, 4)
+constexpr int kTcPieces = kTcChunk * 32 / kTcT;                                    // a thread's 16-byte pieces of the chunk's cells (32 | 64)
 __device__ __forceinline__ void ldsm_x4_trans(uint32_t (&r)[4], const void* p) {
     const unsigned a = static_cast<unsigned>(__cvta_generic_to_shared(p));
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
                  : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
                  : "r"(a));
 }
-// 16 of a thread's 32 pieces of the chunk's cells (piece i = tid + 128 u: key i / 32, K or V, 8 dims): raw BF16
+// 16 of a thread's pieces of the chunk's cells (piece i = tid + kTcT u: key i / 32, K or V, 8 dims): raw BF16
 template <int U0>
 __device__ __forceinline__ void tc_cells_load(const uint16_t* base, int kb, int ke, int g, uint4 (&raw)[16]) {
 #pragma unroll
     for (int u = 0; u < 16; ++u) {
-        const int i = threadIdx.x + 128 * (U0 + u), k = i >> 5, part = (i >> 4) & 1, c8 = (i & 15) * 8, j = kb + k;
+        const int i = threadIdx.x + kTcT * (U0 + u), k = i >> 5, part = (i >> 4) & 1, c8 = (i & 15) * 8, j = kb + k;
         raw[u] = make_uint4(0, 0, 0, 0);
-        if (j < ke) raw[u] = *reinterpret_cast<const uint4*>(base + size_t(j % RC) * kCellElems + part * 256 + g * D + c8);
+        if (j < ke) raw[u] = *reinterpret_cast<const uint4*>(base + size_t(j % RC) * kCellElems + part * kVW + g * D + c8);
     }
 }
 // ... as f16 into Ks / Vs, zero where the cell's tag is not its position
@@ -632,7 +655,7 @@ template <int U0>
 __device__ __forceinline__ void tc_cells_store(const uint4 (&raw)[16], const int* ok, uint16_t* Ks, uint16_t* Vs) {
 #pragma unroll
     for (int u = 0; u < 16; ++u) {
-        const int i = threadIdx.x + 128 * (U0 + u), k = i >> 5, part = (i >> 4) & 1, c8 = (i & 15) * 8;
+        const int i = threadIdx.x + kTcT * (U0 + u), k = i >> 5, part = (i >> 4) & 1, c8 = (i & 15) * 8;
         const uint4 v = ok[k] ? raw[u] : make_uint4(0, 0, 0, 0);
         const uint32_t wv[4] = {v.x, v.y, v.z, v.w};
         uint32_t h[4];
@@ -641,11 +664,11 @@ __device__ __forceinline__ void tc_cells_store(const uint4 (&raw)[16], const int
         *reinterpret_cast<uint4*>((part ? Vs : Ks) + k * kTcS + c8) = make_uint4(h[0], h[1], h[2], h[3]);
     }
 }
-__global__ void __launch_bounds__(128) attn_tc_kernel(const Attn a, const QkPrep p) {
+__global__ void __launch_bounds__(kTcT) attn_tc_kernel(const Attn a, const QkPrep p) {
     extern __shared__ __align__(16) uint8_t smt[];
     uint16_t* Ks = reinterpret_cast<uint16_t*>(smt);   // [128 keys][kTcS] f16
     uint16_t* Vs = Ks + kTcChunk * kTcS;                // [128 keys][kTcS] f16
-    uint16_t* Qh = Vs + kTcChunk * kTcS;                // [64 queries][kTcS] f16
+    uint16_t* Qh = Vs + kTcChunk * kTcS;                // [kQN queries][kTcS] f16
     __shared__ int ok[kTcChunk];
     __shared__ float cs[B * 128];                       // RoPE of the slot's 8 rows
     pdl_trigger();
@@ -664,32 +687,33 @@ __global__ void __launch_bounds__(128) attn_tc_kernel(const Attn a, const QkPrep
     const uint16_t* base = a.ring_kv + size_t(sl.ring * kDraftLayers + a.layer) * RC * kCellElems;
     const int* tags = a.ring_tag + size_t(sl.ring) * RC;
     uint4 raw[16];
-    {
-        const int j = kb + tid;
-        ok[tid] = j < ke && tags[j % RC] == j;
+#pragma unroll
+    for (int k = tid; k < kTcChunk; k += kTcT) {
+        const int j = kb + k;
+        ok[k] = j < ke && tags[j % RC] == j;
     }
     tc_cells_load<0>(base, kb, ke, g, raw);
-    for (int i = tid; i < B * 128; i += 128) cs[i] = __ldcg(p.rope + size_t(s * B) * 128 + i);
+    for (int i = tid; i < B * 128; i += kTcT) cs[i] = __ldcg(p.rope + size_t(s * B) * 128 + i);
     __syncthreads();
-    // B5 + B6: warp w's queries qi = 16 w + u (block row qi / 8, head g * 8 + qi % 8), 8 at a time
+    // B5 + B6: warp w's queries qi = 16 w + u (block row qi / kHQ, head g * kHQ + qi % kHQ), a row's at a time
 #pragma unroll
-    for (int h2 = 0; h2 < 2; ++h2) {
-        float x[8][4];
+    for (int h2 = 0; h2 < kTcRows; ++h2) {
+        float x[kHQ][4];
 #pragma unroll
-        for (int u = 0; u < 8; ++u) {
-            const float* src = p.q + size_t(s * B + 2 * w + h2) * p.ldq + (g * 8 + u) * D;
+        for (int u = 0; u < kHQ; ++u) {
+            const float* src = p.q + size_t(s * B + kTcRows * w + h2) * p.ldq + (g * kHQ + u) * D;
 #pragma unroll
             for (int j = 0; j < 4; ++j) x[u][j] = __ldcg(src + lane + 32 * j);
         }
 #pragma unroll
-        for (int u = 0; u < 8; ++u) {
-            const int i = 2 * w + h2, qi = 8 * i + u;
+        for (int u = 0; u < kHQ; ++u) {
+            const int i = kTcRows * w + h2, qi = kHQ * i + u;
             float y[4];
             head_prep(x[u], qn, cs + i * 128, y);
 #pragma unroll
             for (int j = 0; j < 4; ++j) Qh[qi * kTcS + lane + 32 * j] = to_h(y[j]);
             if (z == 0) {
-                float* Qr = p.Q + size_t(s * B + i) * N + (g * 8 + u) * D;
+                float* Qr = p.Q + size_t(s * B + i) * kQW + (g * kHQ + u) * D;
 #pragma unroll
                 for (int j = 0; j < 4; ++j) Qr[lane + 32 * j] = y[j];
             }
@@ -697,27 +721,34 @@ __global__ void __launch_bounds__(128) attn_tc_kernel(const Attn a, const QkPrep
     }
     if (z == 0) {   // the block's own keys (kv head g, rows 2 w, 2 w + 1) and values, BF16, for the merge
 #pragma unroll
-        for (int u = 0; u < 2; ++u) {
-            const int i = 2 * w + u;
+        for (int u = 0; u < kTcRows; ++u) {
+            const int i = kTcRows * w + u;
             const float* src = p.k + size_t(s * B + i) * p.ldkv + g * D;
             float x[4], y[4];
 #pragma unroll
             for (int j = 0; j < 4; ++j) x[j] = __ldcg(src + lane + 32 * j);
             head_prep(x, kn, cs + i * 128, y);
 #pragma unroll
-            for (int j = 0; j < 4; ++j) p.kvb[size_t(s * B + i) * 512 + g * D + lane + 32 * j] = to_bf(y[j]);
+            for (int j = 0; j < 4; ++j) p.kvb[size_t(s * B + i) * kCellElems + g * D + lane + 32 * j] = to_bf(y[j]);
         }
-        for (int e = tid; e < B * 128; e += 128) {
+        for (int e = tid; e < B * 128; e += kTcT) {
             const int i = e >> 7, d = e & 127;
-            p.kvb[size_t(s * B + i) * 512 + 256 + g * D + d] = to_bf(__ldcg(p.v + size_t(s * B + i) * p.ldkv + g * D + d));
+            p.kvb[size_t(s * B + i) * kCellElems + kVW + g * D + d] = to_bf(__ldcg(p.v + size_t(s * B + i) * p.ldkv + g * D + d));
         }
     }
     if (!has_ctx) return;   // the whole CTA
     tc_cells_store<0>(raw, ok, Ks, Vs);
     tc_cells_load<16>(base, kb, ke, g, raw);
     tc_cells_store<16>(raw, ok, Ks, Vs);
+    if constexpr (kTcPieces == 64) {
+        tc_cells_load<32>(base, kb, ke, g, raw);
+        tc_cells_store<32>(raw, ok, Ks, Vs);
+        tc_cells_load<48>(base, kb, ke, g, raw);
+        tc_cells_store<48>(raw, ok, Ks, Vs);
+    }
+    static_assert(kTcPieces == 32 || kTcPieces == 64);
     __syncwarp();
-    // Q fragments of rows r0 = 16 w + gq and r1 = r0 + 8 (query qi -> block row qi / 8, head g * 8 + qi % 8)
+    // Q fragments of rows r0 = 16 w + gq and r1 = r0 + 8 (query qi -> block row qi / kHQ, head g * kHQ + qi % kHQ)
     const int r0 = 16 * w + gq, r1 = r0 + 8;
     uint32_t qa[8][4];
 #pragma unroll
@@ -741,8 +772,8 @@ __global__ void __launch_bounds__(128) attn_tc_kernel(const Attn a, const QkPrep
             ptx::mma_f16(sc[nt], qa[ks], b);
         }
     }
-    const int low0 = max(sl.lo, sl.pos + (r0 >> 3) - (kDraftWindow - 1));
-    const int low1 = max(sl.lo, sl.pos + (r1 >> 3) - (kDraftWindow - 1));
+    const int low0 = max(sl.lo, sl.pos + r0 / kHQ - (kDraftWindow - 1));
+    const int low1 = max(sl.lo, sl.pos + r1 / kHQ - (kDraftWindow - 1));
     float m0 = -INFINITY, m1 = -INFINITY;
 #pragma unroll
     for (int nt = 0; nt < NT; ++nt)
@@ -794,7 +825,7 @@ __global__ void __launch_bounds__(128) attn_tc_kernel(const Attn a, const QkPrep
             ptx::mma_f16(oc[nt + 1], pa, b1);
         }
     }
-    float* outb = a.part + (size_t(s * kDraftKvHeads + g) * kChunks + z) * 64 * kPartStride;
+    float* outb = a.part + (size_t(s * kDraftKvHeads + g) * kChunks + z) * kQN * kPartStride;
     float* o0 = outb + r0 * kPartStride;
     float* o1 = outb + r1 * kPartStride;
     if (t == 0) o0[0] = m0, o0[1] = l0, o1[0] = m1, o1[1] = l1;
@@ -805,7 +836,7 @@ __global__ void __launch_bounds__(128) attn_tc_kernel(const Attn a, const QkPrep
     }
 }
 
-// B7, merge: one CTA per (slot, row i), warp h = head. Block keys 0..i, then the chunks in ascending order. Lane z
+// B7, merge: kMergeParts CTAs per (slot, row i), a warp per head. Block keys 0..i (all 8: !kDraftCausal), then the chunks in ascending order. Lane z
 // (and z + 32, z + 64) reads chunk z's max and sum, so the loads of all chunks are in flight at once; the sums still go in
 // chunk order.
 template <int CH>
@@ -814,11 +845,11 @@ __global__ void __launch_bounds__(512) attn_merge_kernel(const Attn a) {
     pdl_wait();
     const int s = blockIdx.x, i = blockIdx.y;
     if (s >= a.cnt[2]) return;
-    const int lane = threadIdx.x & 31, h = threadIdx.x >> 5, g = h >> 3, qi = i * 8 + (h & 7);
+    const int lane = threadIdx.x & 31, h = blockIdx.z * kMergeWarps + (threadIdx.x >> 5), g = h / kHQ, qi = i * kHQ + h % kHQ;
     const int row = s * B + i;
     const DraftSlot sl = a.slots[s];
     const Ctx cx = context<CH>(sl);
-    const float* pb = a.part + (size_t(s * kDraftKvHeads + g) * kChunks * 64 + qi) * kPartStride;
+    const float* pb = a.part + (size_t(s * kDraftKvHeads + g) * kChunks * kQN + qi) * kPartStride;
     constexpr int U = ((kDraftWindow - 1 + CH - 1) / CH + 1 + 31) / 32;
     float mz[U], lz[U];
 #pragma unroll
@@ -826,17 +857,18 @@ __global__ void __launch_bounds__(512) attn_merge_kernel(const Attn a) {
         mz[u] = -INFINITY, lz[u] = 0.f;
         const int z = lane + 32 * u;
         if (z < cx.nch) {
-            mz[u] = __ldcg(pb + size_t(z) * 64 * kPartStride);
-            lz[u] = __ldcg(pb + size_t(z) * 64 * kPartStride + 1);
+            mz[u] = __ldcg(pb + size_t(z) * kQN * kPartStride);
+            lz[u] = __ldcg(pb + size_t(z) * kQN * kPartStride + 1);
         }
     }
     float q[4];
 #pragma unroll
-    for (int j = 0; j < 4; ++j) q[j] = __ldcg(a.Q + size_t(row) * N + h * D + lane + 32 * j);
+    for (int j = 0; j < 4; ++j) q[j] = __ldcg(a.Q + size_t(row) * kQW + h * D + lane + 32 * j);
+    const int nb = kDraftCausal ? i + 1 : B;   // the block rows this one reads
     float sb[B];
     float M = -INFINITY;
-    for (int ib = 0; ib <= i; ++ib) {
-        const uint16_t* kr = a.kvb + size_t(s * B + ib) * 512 + g * D;
+    for (int ib = 0; ib < nb; ++ib) {
+        const uint16_t* kr = a.kvb + size_t(s * B + ib) * kCellElems + g * D;
         float p = 0.f;
 #pragma unroll
         for (int j = 0; j < 4; ++j) p = __fmaf_rn(q[j], bf(kr[lane + 32 * j]), p);
@@ -864,23 +896,23 @@ __global__ void __launch_bounds__(512) attn_merge_kernel(const Attn a) {
         const float w = __shfl_sync(0xffffffffu, w0, z & 31);
         const float mzz = __shfl_sync(0xffffffffu, m0, z & 31);
         if (mzz == -INFINITY) continue;
-        const float* pz = pb + size_t(z) * 64 * kPartStride;
+        const float* pz = pb + size_t(z) * kQN * kPartStride;
         L = __fadd_rn(L, w);
 #pragma unroll
         for (int j = 0; j < 4; ++j) o[j] = __fadd_rn(o[j], __fmul_rn(__ldcg(pz + 4 + lane + 32 * j), e));
     }
-    for (int ib = 0; ib <= i; ++ib) {
+    for (int ib = 0; ib < nb; ++ib) {
         const float e = expf(__fsub_rn(sb[ib], M));
         L = __fadd_rn(L, e);
-        const uint16_t* vr = a.kvb + size_t(s * B + ib) * 512 + 256 + g * D;
+        const uint16_t* vr = a.kvb + size_t(s * B + ib) * kCellElems + kVW + g * D;
 #pragma unroll
         for (int j = 0; j < 4; ++j) o[j] = __fadd_rn(o[j], __fmul_rn(e, bf(vr[lane + 32 * j])));
     }
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
         const float v = __fdiv_rn(o[j], L);
-        a.att[size_t(row) * N + h * D + lane + 32 * j] = v;
-        a.att16[size_t(row) * N + h * D + lane + 32 * j] = to_x16(v, a.f16);
+        a.att[size_t(row) * kQW + h * D + lane + 32 * j] = v;
+        a.att16[size_t(row) * kQW + h * D + lane + 32 * j] = to_x16(v, a.f16);
     }
 }
 
@@ -1283,12 +1315,21 @@ __global__ void __launch_bounds__(kDraftScreenK) rank_kernel(const int* sid, con
 // The hot screen's selection (DraftModel::hot): per row the kDraftScreenK largest of the T screen values (value desc,
 // row asc on a tie: the ids ascend with the rows), as ids -> sid[row][32], best first (rescore and rank_kernel sort
 // again). No head_select: that one is fixed to 248,320 columns.
+#if FP4_SM80
+// hot_local_kernel: kHotCluster CTAs per row, CTA c takes rows c S .. c S + S - 1 (S = T / 8), its keys in registers (E per
+#else
 // A cluster of kHotCluster CTAs per row, CTA c takes rows c S .. c S + S - 1 (S = T / 8), its keys in registers (E per
+#endif
 // thread, one read of the row). Each CTA finds its own 32 best by (key desc, row asc): a radix select of the 32nd
 // largest key over 4 bytes (warp-aggregated shared histogram, warp 0 finds the digit by a suffix scan), and when that
 // key has more ties than it needs, a second radix select over ~row among the ties (the lowest rows). Under that strict
+#if FP4_SM80
+// order the row's 32 best lie among the 8 x 32 local ones, which go to global memory ([row][8][32] keys, then rows);
+// hot_rank_kernel ranks them (count of better ones; upstream: CTA 0 of a cluster, through distributed shared memory), so the result is exact for any values and any number of ties.
+#else
 // order the row's 32 best lie among the 8 x 32 local ones; CTA 0 gathers them through distributed shared memory and
 // ranks them (count of better ones), so the result is exact for any values and any number of ties.
+#endif
 constexpr int kHotThreads = 512, kHotCluster = 8;
 __device__ __forceinline__ uint32_t hot_key(float f) {   // ascending keys for ascending floats
     const uint32_t b = __float_as_uint(f);
@@ -1298,10 +1339,12 @@ struct HotShared {
     unsigned hist[256];
     uint32_t prefix, eq;
     int need, n;
+#if !FP4_SM80
     uint32_t lk[kDraftScreenK];               // this CTA's best keys and rows (any order)
     int li[kDraftScreenK];
     uint32_t mk[kHotCluster * kDraftScreenK + kDraftExtra];   // CTA 0: all of them, then the row's extras
     int mi[kHotCluster * kDraftScreenK + kDraftExtra];
+#endif
 };
 // The n-th largest key (n >= 1) among this CTA's valid elements (MODE 0: key[k]; MODE 1: ~row among those whose key
 // is p1), a byte at a time from the top. Returns the key's leading bytes (prefix, under mask), how many of the
@@ -1361,6 +1404,12 @@ __device__ __forceinline__ void hot_nth(const uint32_t (&key)[E], int S, int b0,
         if (eq == uint32_t(need)) break;   // the same in every thread
     }
 }
+#if FP4_SM80
+// Extras (DraftModel::extra, may be null): the row's xn[row] ids xid with exact scores xz join the final ranking
+// as columns T .. T + xn - 1 (so a tie goes to the screen's id, as with the old single-CTA kernel).
+template <int E>
+__global__ void __launch_bounds__(kHotThreads) hot_local_kernel(const float* z, int T, const int* nrows, uint32_t* lk, int* li) {
+#else
 __device__ __forceinline__ void cluster_sync_all() {   // release / acquire over the cluster
     asm volatile("barrier.cluster.arrive.release.aligned;\n\tbarrier.cluster.wait.acquire.aligned;" ::: "memory");
 }
@@ -1378,14 +1427,20 @@ __device__ __forceinline__ uint32_t ld_cluster_u32(const void* local, int rank) 
 template <int E>
 __global__ void __launch_bounds__(kHotThreads) hot_select_kernel(const float* z, int T, const int* hot, const int* nrows,
                                                                  int* sid, const float* xz, const int* xid, const int* xn) {
+#endif
     __shared__ HotShared sh;
     pdl_trigger();
     pdl_wait();
     const int row = blockIdx.y, t = threadIdx.x;
+#if FP4_SM80
+    if (row >= *nrows) return;
+    const int c = blockIdx.x, S = T / kHotCluster, b0 = c * S, n = min(kDraftScreenK, S);
+#else
     if (row >= *nrows) return;   // the whole cluster (one row)
     unsigned crank;
     asm("mov.u32 %0, %%cluster_ctarank;" : "=r"(crank));
     const int c = int(crank), S = T / kHotCluster, b0 = c * S, n = min(kDraftScreenK, S);
+#endif
     const float* zr = z + size_t(row) * T + b0;
     uint32_t key[E];
 #pragma unroll
@@ -1407,6 +1462,27 @@ __global__ void __launch_bounds__(kHotThreads) hot_select_kernel(const float* z,
         const uint32_t km = key[k] & m1;
         if (j < S && (km > p1 || (km == p1 && (all_ties || (~uint32_t(b0 + j) & m2) >= p2)))) {
             const int p = atomicAdd(&sh.n, 1);
+#if FP4_SM80
+            const size_t o = (size_t(row) * kHotCluster + c) * kDraftScreenK + p;   // p < n: exactly n are taken
+            lk[o] = key[k], li[o] = b0 + j;
+        }
+    }
+}
+struct HotRank {
+    uint32_t mk[kHotCluster * kDraftScreenK + kDraftExtra];   // the local bests, then the row's extras
+    int mi[kHotCluster * kDraftScreenK + kDraftExtra];
+};
+// S >= kDraftScreenK (hot_select checks it), so every CTA of hot_local_kernel left kDraftScreenK of them.
+__global__ void __launch_bounds__(kHotThreads) hot_rank_kernel(int T, const int* hot, const int* nrows, int* sid, const float* xz,
+                                                               const int* xid, const int* xn, const uint32_t* lk, const int* li) {
+    __shared__ HotRank sh;
+    const int row = blockIdx.x, t = threadIdx.x;
+    if (row >= *nrows) return;
+    constexpr int M = kHotCluster * kDraftScreenK;
+    static_assert(M <= kHotThreads);
+    if (t < M) sh.mk[t] = lk[size_t(row) * M + t], sh.mi[t] = li[size_t(row) * M + t];
+    __syncthreads();
+#else
             sh.lk[p] = key[k], sh.li[p] = b0 + j;
         }
     }
@@ -1419,6 +1495,7 @@ __global__ void __launch_bounds__(kHotThreads) hot_select_kernel(const float* z,
     }
     cluster_sync_all();   // CTA 0 has read them (and its own threads see mk, mi); the others may leave
     if (c != 0) return;
+#endif
     const int nx = xn ? min(max(xn[row], 0), kDraftExtra) : 0;
     if (nx == 0) {
         if (t >= M) return;
@@ -1482,6 +1559,24 @@ __global__ void __launch_bounds__(256) extra_bf16_kernel(const uint16_t* lm, con
     }
 }
 
+#if FP4_SM80
+// `work`: draft_hot_work_bytes(rows). E = keys per thread (S <= 512 E).
+cudaError_t hot_select(const float* z, int T, int rows, const int* nrows, const int* hot, int* sid, void* work, cudaStream_t st,
+                       bool pdl, const float* xz = nullptr, const int* xid = nullptr, const int* xn = nullptr) {
+    if (T < kHotCluster * kDraftScreenK || T % kHotCluster || T / kHotCluster > kHotThreads * 64 || rows < 1 || !work)
+        return cudaErrorInvalidValue;
+    uint32_t* lk = static_cast<uint32_t*>(work);
+    int* li = reinterpret_cast<int*>(lk + size_t(rows) * kHotCluster * kDraftScreenK);
+    const int S = T / kHotCluster;
+    const dim3 grid(kHotCluster, rows), block(kHotThreads);
+    if (S <= kHotThreads * 16) hot_local_kernel<16><<<grid, block, 0, st>>>(z, T, nrows, lk, li);
+    else if (S <= kHotThreads * 32) hot_local_kernel<32><<<grid, block, 0, st>>>(z, T, nrows, lk, li);
+    else hot_local_kernel<64><<<grid, block, 0, st>>>(z, T, nrows, lk, li);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) return e;
+    return launch(hot_rank_kernel, rows, kHotThreads, 0, st, pdl, T, hot, nrows, sid, xz, xid, xn, (const uint32_t*)lk,
+                  (const int*)li);
+#else
 // Grid (kHotCluster, rows) in clusters of kHotCluster; E = keys per thread (S <= 512 E).
 cudaError_t hot_select(const float* z, int T, int rows, const int* nrows, const int* hot, int* sid, cudaStream_t st,
                        bool pdl, const float* xz = nullptr, const int* xid = nullptr, const int* xn = nullptr) {
@@ -1504,6 +1599,7 @@ cudaError_t hot_select(const float* z, int T, int rows, const int* nrows, const 
     if (S <= kHotThreads * 16) return cudaLaunchKernelEx(&cfg, hot_select_kernel<16>, z, T, hot, nrows, sid, xz, xid, xn);
     if (S <= kHotThreads * 32) return cudaLaunchKernelEx(&cfg, hot_select_kernel<32>, z, T, hot, nrows, sid, xz, xid, xn);
     return cudaLaunchKernelEx(&cfg, hot_select_kernel<64>, z, T, hot, nrows, sid, xz, xid, xn);
+#endif
 }
 
 Theta theta_of(const DraftModel& m) {
@@ -1524,27 +1620,32 @@ DraftModel draft_model(const DraftWeights& w) {
     for (int l = 0; l < kDraftLayers; ++l) {
         const DraftLayerWeights& L = w.layer[l];
         auto& P = m.layer[l];
-        P.kpa = bf16m(L.attn_conv_proj, 512, N);
-        P.q = bf16m(L.q_proj, N, N);
-        P.k = bf16m(L.k_proj, 256, N);
-        P.v = bf16m(L.v_proj, 256, N);
-        P.o = bf16m(L.o_proj, N, N);
-        P.kpm = bf16m(L.mlp_conv_proj, 512, N);
+        P.kpa = bf16m(L.attn_conv_proj, kDW, N);
+        P.q = bf16m(L.q_proj, kQW, N);
+        P.k = bf16m(L.k_proj, kVW, N);
+        P.v = bf16m(L.v_proj, kVW, N);
+        P.o = bf16m(L.o_proj, N, kQW);
+        P.kpm = bf16m(L.mlp_conv_proj, kDW, N);
         P.gate = bf16m(L.gate_proj, kDraftFF, N);
         P.up = bf16m(L.up_proj, kDraftFF, N);
         P.down = bf16m(L.down_proj, N, kDraftFF);
     }
     m.fc = bf16m(w.fc, N, kDraftTapWidth);
     m.hidden_proj = bf16m(w.hidden_proj, kDraftRank, N);
-    for (int d = 0; d < 64; ++d) m.theta[d] = static_cast<float>(std::pow(1e7, -d / 64.0));
+    for (int d = 0; d < 64; ++d) m.theta[d] = static_cast<float>(std::pow(kDraftRopeTheta, -d / 64.0));
     return m;
 }
 
 size_t draft_scratch_bytes(int slots) { return slots >= 1 && slots <= kDraftMaxSlots ? layout(slots).total : 0; }
 
 cudaError_t draft_hot_select(const float* z, int T, int rows, const int* nrows, const int* hot, int* sid,
+#if FP4_SM80
+                             void* work, cudaStream_t st, bool pdl) {
+    return hot_select(z, T, rows, nrows, hot, sid, work, st, pdl);
+#else
                              cudaStream_t st, bool pdl) {
     return hot_select(z, T, rows, nrows, hot, sid, st, pdl);
+#endif
 }
 
 int draft_hot_rows(int hot) {
@@ -1612,6 +1713,14 @@ cudaError_t nvfp4_compress(const uint16_t* w, int M, int K, void* scratch, cudaS
     return cudaSuccess;
 }
 
+cudaError_t nvfp4_copy(const uint16_t* w, int M, int K, void* buffer, cudaStream_t st, ProdMatrix* out, bool search) {
+    if (!w || !buffer || !out || M < 16 || M % 16 || K < 256 || K % 256) return cudaErrorInvalidValue;
+    uint8_t* codes = static_cast<uint8_t*>(buffer);
+    uint8_t* scales = codes + size_t(M) * K / 2;
+    const cudaError_t e = nvfp4_build({{w, M}}, K, codes, scales, reinterpret_cast<unsigned*>(scales), st, out, search);
+    return e != cudaSuccess ? e : cudaStreamSynchronize(st);
+}
+
 cudaError_t draft_compress(DraftModel& m, void* scratch, cudaStream_t st) {
     if (!scratch || m.nvfp4) return cudaErrorInvalidValue;
     // Quantise the stacked BF16 matrices into the scratch, then copy codes + scales over the first one's memory.
@@ -1634,16 +1743,16 @@ cudaError_t draft_compress(DraftModel& m, void* scratch, cudaStream_t st) {
     for (int l = 0; l < kDraftLayers; ++l) {
         const DraftLayerWeights& W = m.w.layer[l];
         auto& L = m.layer[l];
-        if ((e = put({{W.attn_conv_proj, 512}}, N, &L.kpa)) != cudaSuccess) return e;
-        if ((e = put({{W.q_proj, N}, {W.k_proj, 256}, {W.v_proj, 256}}, N, &L.qkv)) != cudaSuccess) return e;
-        if ((e = put({{W.o_proj, N}}, N, &L.o)) != cudaSuccess) return e;
-        if ((e = put({{W.mlp_conv_proj, 512}}, N, &L.kpm)) != cudaSuccess) return e;
+        if ((e = put({{W.attn_conv_proj, kDW}}, N, &L.kpa)) != cudaSuccess) return e;
+        if ((e = put({{W.q_proj, kQW}, {W.k_proj, kVW}, {W.v_proj, kVW}}, N, &L.qkv)) != cudaSuccess) return e;
+        if ((e = put({{W.o_proj, N}}, kQW, &L.o)) != cudaSuccess) return e;
+        if ((e = put({{W.mlp_conv_proj, kDW}}, N, &L.kpm)) != cudaSuccess) return e;
         if ((e = put({{W.gate_proj, kDraftFF}, {W.up_proj, kDraftFF}}, N, &L.gu)) != cudaSuccess) return e;
         if ((e = put({{W.down_proj, N}}, kDraftFF, &L.down)) != cudaSuccess) return e;
-        L.q = nvfp4_rows(L.qkv, 0, N);
-        L.k = nvfp4_rows(L.qkv, N, 256);
-        L.v = nvfp4_rows(L.qkv, N + 256, 256);
-        L.kv = nvfp4_rows(L.qkv, N, 512);
+        L.q = nvfp4_rows(L.qkv, 0, kQW);
+        L.k = nvfp4_rows(L.qkv, kQW, kVW);
+        L.v = nvfp4_rows(L.qkv, kQW + kVW, kVW);
+        L.kv = nvfp4_rows(L.qkv, kQW, 2 * kVW);
         L.gate = nvfp4_rows(L.gu, 0, kDraftFF);
         L.up = nvfp4_rows(L.gu, kDraftFF, kDraftFF);
     }
@@ -1725,18 +1834,18 @@ static cudaError_t commit(const DraftModel& m, const DraftRings& rings, const vo
     else
         r = prod(m.fc, XFmt::f32, taps, ldt, e, N, ncap, n_live, st, pdl);
     if (r != cudaSuccess) return r;
-    if ((r = launch(commit_norm_kernel, ncap, 256, 0, st, pdl, (const float*)e, c, c16, m.w.hidden_norm, ncap, n_live, m.nvfp4)) !=
+    if ((r = launch(commit_norm_kernel, ncap, kNT, 0, st, pdl, (const float*)e, c, c16, m.w.hidden_norm, ncap, n_live, m.nvfp4)) !=
         cudaSuccess)
         return r;
     for (int l = 0; l < kDraftLayers; ++l) {
         if (m.layer[l].kv.M) {   // NVFP4: k | v of the layer as one product, straight into [k_l | v_l]
-            if ((r = prod(m.layer[l].kv, XFmt::x16, c16, N, kv + 2 * l * 256, 2560, ncap, n_live, st, pdl)) != cudaSuccess)
+            if ((r = prod(m.layer[l].kv, XFmt::x16, c16, N, kv + 2 * l * kVW, kKvLd, ncap, n_live, st, pdl)) != cudaSuccess)
                 return r;
             continue;
         }
-        if ((r = prod(m.layer[l].k, XFmt::x16, c16, N, kv + 2 * l * 256, 2560, ncap, n_live, st, pdl)) != cudaSuccess)
+        if ((r = prod(m.layer[l].k, XFmt::x16, c16, N, kv + 2 * l * kVW, kKvLd, ncap, n_live, st, pdl)) != cudaSuccess)
             return r;
-        if ((r = prod(m.layer[l].v, XFmt::x16, c16, N, kv + (2 * l + 1) * 256, 2560, ncap, n_live, st, pdl)) !=
+        if ((r = prod(m.layer[l].v, XFmt::x16, c16, N, kv + (2 * l + 1) * kVW, kKvLd, ncap, n_live, st, pdl)) !=
             cudaSuccess)
             return r;
     }
@@ -1763,7 +1872,7 @@ cudaError_t draft_commit(const DraftModel& m, const DraftRings& rings, const uin
 // give prod()'s bits).
 static bool rows_path(const ProdMatrix& m, int R) {
     if (m.fmt != WFmt::nvfp4 || R > 64) return false;
-    if (m.M <= 512) return R > 32;
+    if (m.M <= kDW) return R > 32;
     if (m.M >= 8192 && m.chains > 1) return R <= 40;
     if (m.K >= 6144) return true;
     if (m.M > 2048 && m.M < 8192) return R > 16 && R <= 56;
@@ -1810,52 +1919,65 @@ cudaError_t draft_block(const DraftModel& m, const DraftRings& rings, const Draf
 #define DCK(x)                                \
     if ((e = (x)) != cudaSuccess) return e;
     float* rope = at<float>(scratch, L.rope);
-    DCK(launch(embed_norm_kernel, R, 256, 0, st, pdl, slots, ncap, n_live, m.w.embed, m.w.layer[0].input_norm, r, a,
+    DCK(launch(embed_norm_kernel, R, kNT, 0, st, pdl, slots, ncap, n_live, m.w.embed, m.w.layer[0].input_norm, r, a,
                a16, cnt, m.nvfp4, rope, th));
     for (int l = 0; l < kDraftLayers; ++l) {
         const auto& P = m.layer[l];
         const auto& W = m.w.layer[l];
         float* a1 = at<float>(scratch, L.a1) + size_t(l) * L.rows * N;
-        float* Q = at<float>(scratch, L.Q) + size_t(l) * L.rows * N;
-        float* att = at<float>(scratch, L.att) + size_t(l) * L.rows * N;
+        float* Q = at<float>(scratch, L.Q) + size_t(l) * L.rows * kQW;
+        float* att = at<float>(scratch, L.att) + size_t(l) * L.rows * kQW;
         if (l > 0) {   // B14 of layer l-1, then B1 of layer l
             ConvNorm c{f, dM, m.w.layer[l - 1].mlp_conv_base, 1, r, W.input_norm, a, a16, nullptr, nullptr, cnt, m.nvfp4};
-            DCK(launch(conv_addnorm_kernel, R, 256, 0, st, pdl, c));
+            DCK(launch(conv_addnorm_kernel, R, kNT, 0, st, pdl, c));
         }
-        DCK(mp(P.kpa, a16, N, dA, 512));                       // B2
-        DCK(launch(conv_kernel, R, 256, 0, st, pdl, ConvNorm{a, dA, W.attn_conv_base, 0, nullptr, nullptr, a1, a1_16, nullptr, nullptr, cnt, m.nvfp4}));
+        DCK(mp(P.kpa, a16, N, dA, kDW));                       // B2
+        DCK(launch(conv_kernel, R, kNT, 0, st, pdl, ConvNorm{a, dA, W.attn_conv_base, 0, nullptr, nullptr, a1, a1_16, nullptr, nullptr, cnt, m.nvfp4}));
         QkPrep qp{q, kraw, vraw, W.q_norm, W.k_norm, slots, cnt, Q, kvb, rope};
         if (P.qkv.M) {   // NVFP4: q | k | v as one product
             DCK(mp(P.qkv, a1_16, N, qkv, kQkv));                // B4
-            qp.q = qkv, qp.k = qkv + N, qp.v = qkv + N + 256, qp.ldq = qp.ldkv = kQkv;
+            qp.q = qkv, qp.k = qkv + kQW, qp.v = qkv + kQW + kVW, qp.ldq = qp.ldkv = kQkv;
         } else {
-            DCK(mp(P.q, a1_16, N, q, N));                         // B4
-            DCK(mp(P.k, a1_16, N, kraw, 256));
-            DCK(mp(P.v, a1_16, N, vraw, 256));
+            DCK(mp(P.q, a1_16, N, q, kQW));                         // B4
+            DCK(mp(P.k, a1_16, N, kraw, kVW));
+            DCK(mp(P.v, a1_16, N, vraw, kVW));
         }
-        if (!m.tc_attn) DCK(launch(qk_prep_kernel, R, 576, 0, st, pdl, qp));   // tensor cores: inside attn_tc_kernel
+        if (!m.tc_attn) {   // tensor cores: inside attn_tc_kernel
+            if constexpr (kPrepParts == 1) {
+                DCK(launch(qk_prep_kernel, R, kPrepWarps * 32, 0, st, pdl, qp));
+            } else {
+                qk_prep_kernel<<<dim3(R, kPrepParts), kPrepWarps * 32, 0, st>>>(qp);
+                DCK(cudaGetLastError());
+            }
+        }
         const Attn at_{Q, kvb, rings.kv, rings.tag, l, slots, cnt, part, att, att16, m.nvfp4};
         {
+#if !FP4_SM80
             cudaLaunchAttribute attr[1];
             attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
             attr[0].val.programmaticStreamSerializationAllowed = 1;
+#endif
             cudaLaunchConfig_t cfg{};
             cfg.gridDim = dim3(ncap, kDraftKvHeads, kChunks);
-            cfg.blockDim = dim3(256);
+            cfg.blockDim = dim3(4 * kQN);
             cfg.dynamicSmemBytes = attn_smem;
             cfg.stream = st;
+#if FP4_SM80
+            (void)pdl;   // no programmatic dependent launch on 8.0 (src/gpu/sm80.cuh)
+#else
             cfg.attrs = pdl ? attr : nullptr;
             cfg.numAttrs = pdl ? 1 : 0;
+#endif
             if (m.tc_attn) {
                 cfg.gridDim = dim3(ncap, kDraftKvHeads, (kDraftWindow - 1 + kTcChunk - 1) / kTcChunk + 1);
-                cfg.blockDim = dim3(128);
+                cfg.blockDim = dim3(kTcT);
                 cfg.dynamicSmemBytes = kTcSmem;
                 DCK(cudaLaunchKernelEx(&cfg, attn_tc_kernel, at_, qp));
             } else {
                 DCK(cudaLaunchKernelEx(&cfg, attn_chunk_kernel, at_));
             }
-            cfg.gridDim = dim3(ncap, B, 1);
-            cfg.blockDim = dim3(512);
+            cfg.gridDim = dim3(ncap, B, kMergeParts);
+            cfg.blockDim = dim3(32 * kMergeWarps);
             cfg.dynamicSmemBytes = 0;
             if (m.tc_attn) {
                 DCK(cudaLaunchKernelEx(&cfg, attn_merge_kernel<kTcChunk>, at_));
@@ -1863,11 +1985,11 @@ cudaError_t draft_block(const DraftModel& m, const DraftRings& rings, const Draf
                 DCK(cudaLaunchKernelEx(&cfg, attn_merge_kernel<kKeyChunk>, at_));
             }
         }
-        DCK(mp(P.o, att16, N, o, N));                           // B8
-        DCK(launch(conv_addnorm_kernel, R, 256, 0, st, pdl,
+        DCK(mp(P.o, att16, kQW, o, N));                           // B8
+        DCK(launch(conv_addnorm_kernel, R, kNT, 0, st, pdl,
                    ConvNorm{o, dA, W.attn_conv_base, 1, r, W.post_norm, mm, m16, nullptr, nullptr, cnt, m.nvfp4}));   // B9, B10
-        DCK(mp(P.kpm, m16, N, dM, 512));                       // B11
-        DCK(launch(conv_kernel, R, 256, 0, st, pdl, ConvNorm{mm, dM, W.mlp_conv_base, 0, nullptr, nullptr, nullptr, m1_16, nullptr, nullptr, cnt, m.nvfp4}));
+        DCK(mp(P.kpm, m16, N, dM, kDW));                       // B11
+        DCK(launch(conv_kernel, R, kNT, 0, st, pdl, ConvNorm{mm, dM, W.mlp_conv_base, 0, nullptr, nullptr, nullptr, m1_16, nullptr, nullptr, cnt, m.nvfp4}));
         const bool gu = P.gu.M != 0;   // NVFP4: gate | up as one product into gt (rows of 2 kDraftFF over gt and up)
         if (gu) {
             DCK(mp(P.gu, m1_16, N, gt, 2 * kDraftFF));          // B13
@@ -1876,22 +1998,28 @@ cudaError_t draft_block(const DraftModel& m, const DraftRings& rings, const Draf
             DCK(mp(P.up, m1_16, N, up, kDraftFF));
         }
         {
+#if !FP4_SM80
             cudaLaunchAttribute attr[1];
             attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
             attr[0].val.programmaticStreamSerializationAllowed = 1;
+#endif
             cudaLaunchConfig_t cfg{};
             cfg.gridDim = dim3(kDraftFF / 256, R);
             cfg.blockDim = dim3(256);
             cfg.stream = st;
+#if FP4_SM80
+            (void)pdl;   // no programmatic dependent launch on 8.0 (src/gpu/sm80.cuh)
+#else
             cfg.attrs = pdl ? attr : nullptr;
             cfg.numAttrs = pdl ? 1 : 0;
+#endif
             DCK(cudaLaunchKernelEx(&cfg, silu_mul_kernel, (const float*)gt, gu ? (const float*)gt + kDraftFF : (const float*)up,
                                    gu ? 2 * kDraftFF : kDraftFF, sg16, (const int*)cnt, m.nvfp4));
         }
         DCK(mp(P.down, sg16, kDraftFF, f, N));
     }
     // B14 of layer 4 and B15
-    DCK(launch(conv_addnorm_kernel, R, 256, 0, st, pdl,
+    DCK(launch(conv_addnorm_kernel, R, kNT, 0, st, pdl,
                ConvNorm{f, dM, m.w.layer[kDraftLayers - 1].mlp_conv_base, 1, r, m.w.norm, h, nullptr, h7, h7_16, cnt, false,
                         at<uint16_t>(scratch, L.h7h)}));
 #undef DCK
@@ -1964,7 +2092,11 @@ cudaError_t draft_walk(const DraftModel& m, const DraftSlot* slots, int ncap, co
                                        (const int*)xid, (const int*)xn, xz)) != cudaSuccess)
                     return e;
             }
+#if FP4_SM80
+            if ((e = hot_select(ho.logits, m.screen.M, R7, cnt + 1, m.hot, so.top_id, at<void>(scratch, L.hot), st, pdl, ex ? (const float*)xz : nullptr,
+#else
             if ((e = hot_select(ho.logits, m.screen.M, R7, cnt + 1, m.hot, so.top_id, st, pdl, ex ? (const float*)xz : nullptr,
+#endif
                                 ex ? (const int*)xid : nullptr, ex ? (const int*)xn : nullptr)) != cudaSuccess)
                 return e;
         } else {
@@ -2003,15 +2135,21 @@ cudaError_t draft_walk(const DraftModel& m, const DraftSlot* slots, int ncap, co
     Lattice la{slots, ho.top_id, ho.top_logit, g, m.w.pred_codebook, m.w.succ_codebook, cnt,
                at<float>(scratch, L.lattice), at<float>(scratch, L.path), out};
     {
+#if !FP4_SM80
         cudaLaunchAttribute attr[1];
         attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
         attr[0].val.programmaticStreamSerializationAllowed = 1;
+#endif
         cudaLaunchConfig_t cfg{};
         cfg.gridDim = dim3(ncap, kDraftDrafts);
         cfg.blockDim = dim3(512);
         cfg.stream = st;
+#if FP4_SM80
+        (void)pdl;   // no programmatic dependent launch on 8.0 (src/gpu/sm80.cuh)
+#else
         cfg.attrs = pdl ? attr : nullptr;
         cfg.numAttrs = pdl ? 1 : 0;
+#endif
         if ((e = cudaLaunchKernelEx(&cfg, lattice_kernel, la)) != cudaSuccess) return e;
     }
     return launch(walk_kernel, ncap, 32, 0, st, pdl, la);

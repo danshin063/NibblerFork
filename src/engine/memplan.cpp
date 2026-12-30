@@ -53,6 +53,11 @@ ShareAdvice share_advice(const SystemMemory& m, double device_need, double pinne
         return s;
     }
     const double installed = m.ram_installed > 0 ? static_cast<double>(m.ram_installed) : total + static_cast<double>(m.share);
+    if (m.discrete) {   // the card's memory is what it is: min_gb and max_gb stay 0
+        s.installed_gib = gib(static_cast<double>(m.share));
+        s.windows_gib = gib(total);
+        return s;
+    }
     s.installed_gib = gib(installed);
     s.min_gb = std::max(32, static_cast<int>(std::ceil((gib(device_need) + kShareOverheadGiB) / 8.0)) * 8);
     // Windows keeps what it and its programs hold now (a smaller share does not change that) and the pinned memory
@@ -77,6 +82,7 @@ std::string share_advice_text(const SystemMemory& m, const ShareAdvice& s) {
                    ? std::string()
                    : std::format("This machine has too little memory for the model: it needs about {:.0f} GiB, of {:.0f} GiB",
                                  std::ceil(s.windows_gib), s.installed_gib);
+    if (m.discrete) return {};
     const double share = gib(static_cast<double>(m.share));
     // windows_gib is then what Windows needs (the modules less max_gb)
     if (s.max_gb < s.min_gb)
@@ -117,22 +123,24 @@ PoolPlan plan_pool(const SystemMemory& m, const PoolAsk& a) {
     if (m.unified) p.free_share = std::max(0.0, p.free_share - pinned_first);
 
     // The KV pool: as asked, or the free share above the block and the reserve.
+    const double kv_max = m.discrete ? kKvAutoMaxDiscreteGiB : kKvAutoMaxGiB;
+    const double reserve = m.discrete ? kKvAutoReserveDiscreteGiB : kKvAutoReserveGiB;
     std::string kv_why;
     double kv = a.kv_gib;
     if (p.kv_auto) {
-        const double cap = std::max(kKvAutoFloorGiB, std::min(a.kv_auto_max, kKvAutoMaxGiB));
+        const double cap = std::max(kKvAutoFloorGiB, std::min(a.kv_auto_max, kv_max));
         const double base = std::min(kKvAutoMinGiB, cap);
         const double block_min = a.device_fixed + pages_of(base, a.page_cost) * a.page_cost;
-        const double spare = p.free_share - block_min - kKvAutoReserveGiB * kGiBp;
+        const double spare = p.free_share - block_min - reserve * kGiBp;
         const double short_by = block_min + kKvAutoHeadroomGiB * kGiBp - p.free_share;
         if (spare > 0) {
             kv = std::min(cap, base + spare / kGiBp);
             kv_why = std::format("{:.1f} GiB of the share free above the block and the {:.0f} GiB reserve{}", gib(spare),
-                                 kKvAutoReserveGiB, cap < kKvAutoMaxGiB ? std::format(", at most {:.1f} GiB", cap) : "");
+                                 reserve, cap < kv_max ? std::format(", at most {:.1f} GiB", cap) : "");
             if (m.unified)
                 kv_why = std::format("{:.1f} GiB free above the block, the pinned memory and the {:.0f} GiB reserve{}",
-                                     gib(spare), kKvAutoReserveGiB,
-                                     cap < kKvAutoMaxGiB ? std::format(", at most {:.1f} GiB", cap) : "");
+                                     gib(spare), reserve,
+                                     cap < kv_max ? std::format(", at most {:.1f} GiB", cap) : "");
         } else if (short_by > 0) {
             kv = std::max(kKvAutoFloorGiB, base - short_by / kGiBp);
             kv_why = std::format("the share is {:.2f} GiB short of a {:.0f} GiB pool", gib(short_by), base);
@@ -222,6 +230,22 @@ PoolPlan plan_pool(const SystemMemory& m, const PoolAsk& a) {
         if (advice.empty() && !p.kv_auto) p.error += ". Or give the conversation cache less memory (kvGib, --kv-gib)";
         if (advice.empty() && a.pinned_host > 0)
             p.error += ". The host tier can also be made smaller (hostCacheGib, --host-cache-gib)";
+        return p;
+    }
+    if (m.discrete && p.device_bytes > p.free_share) {
+        p.error = std::format("not enough GPU memory: the model needs {:.1f} GiB, but only {:.1f} GiB of the card's {:.1f} GiB "
+                              "are free. Close other programs on the GPU (nvidia-smi lists them), or make the context, the "
+                              "slots or the conversation cache smaller (--ctx, --slots, --kv-gib)",
+                              gib(p.device_bytes), gib(p.free_share), gib(static_cast<double>(m.share)));
+        return p;
+    }
+    if (m.discrete && p.pinned_bytes > p.pinned_room) {
+        p.error = std::format("not enough free RAM: the server pins {:.1f} GiB ({:.1f} GiB of tables, {:.1f} GiB of conversation "
+                              "snapshots, {:.1f} GiB of buffers{}), but only {:.1f} GiB of {:.1f} GiB are free{}",
+                              gib(p.pinned_bytes), gib(a.pinned_tables), gib(n * a.snapshot_bytes), gib(a.pinned_buffers),
+                              a.pinned_host > 0 ? std::format(", {:.1f} GiB of host tier", gib(a.pinned_host)) : "",
+                              gib(p.pinned_room), gib(static_cast<double>(m.ram_total)),
+                              a.tables_movable > 0 ? ". With --tables-gpu the tables sit on the card" : "");
         return p;
     }
     if (p.device_bytes > p.free_share) {

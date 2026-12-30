@@ -15,9 +15,18 @@
 
 namespace fp4::kern {
 
+#if FP4_FLASH_NEXT   // incoai/Qwen3.8-Flash-Next-DFlash2: the numbers in the comments below are Qwen4's
+inline constexpr int kDraftHidden = 2560, kDraftLayers = 5, kDraftBlock = 8, kDraftDrafts = 7;
+inline constexpr int kDraftHeads = 32, kDraftKvHeads = 8, kDraftHeadDim = 128, kDraftFF = 7680;
+inline constexpr bool kDraftCausal = false;              // a block row reads all 8 rows of its block (config.json is_causal)
+inline constexpr double kDraftRopeTheta = 1e4;
+#else
 inline constexpr int kDraftHidden = 2048, kDraftLayers = 5, kDraftBlock = 8, kDraftDrafts = 7;
 inline constexpr int kDraftHeads = 16, kDraftKvHeads = 2, kDraftHeadDim = 128, kDraftFF = 6144;
-inline constexpr int kDraftTapWidth = 5 * 2048;          // a row's taps: [5][2048] f32, tap k at k * 2048
+inline constexpr bool kDraftCausal = true;               // a block row reads the block's rows up to itself
+inline constexpr double kDraftRopeTheta = 1e7;
+#endif
+inline constexpr int kDraftTapWidth = 5 * kDraftHidden;  // a row's taps: [5][2048] f32, tap k at k * 2048
 inline constexpr int kDraftRank = 256, kDraftCand = 16;
 inline constexpr int kDraftWindow = 2048;                // a row at P reads keys at P - 2047 .. P
 inline constexpr int kDraftRingCells = 2064;             // >= 2047 + 16 (spec 08 6.4, design A11)
@@ -26,7 +35,11 @@ inline constexpr int kDraftMaxSlots = 16;                // slots per pass (8 ro
                                                          // run as prod_rows tiles, one weight read for all rows)
 inline constexpr int kDraftScratchSlots = 4;             // default scratch capacity (draft_scratch_bytes)
 inline constexpr int kDraftMaxCommit = 32;               // rows per commit call
+#if FP4_FLASH_NEXT
+inline constexpr int kDraftTapLayers[5] = {5, 15, 25, 35, 45};    // a tap: the mean of the 4 streams after this (finished) layer
+#else
 inline constexpr int kDraftTapLayers[5] = {20, 24, 28, 32, 36};   // target layers whose attention read is a tap
+#endif
 
 // One drafter layer as stored in the drafter's model.safetensors (BF16, row-major [out][in]).
 struct DraftLayerWeights {
@@ -68,7 +81,7 @@ struct DraftModel {
     // of their rows); M = 0 before.
     struct Layer { ProdMatrix kpa, q, k, v, o, kpm, gate, up, down, qkv, gu, kv; } layer[kDraftLayers];
     ProdMatrix fc, hidden_proj;
-    float theta[64];                  // RoPE: f32(1e7^(-d/64)), rounded once from double
+    float theta[64];                  // RoPE: f32(kDraftRopeTheta^(-d/64)), rounded once from double
     ProdMatrix screen{};              // NVFP4 copy of lm_head for the candidate screen (draft_screen_build); M = 0: none,
                                       // the candidates come from the full BF16 head pass
     const int* hot = nullptr;         // hot vocabulary (draft_screen_build with hot > 0): screen row r holds id hot[r]
@@ -110,7 +123,13 @@ inline constexpr int kDraftExtra = 512;
 // The hot screen's selection on its own (tests): rows r < *nrows (device) of z [rows][T] -> sid[r][0..31] = hot[i] (i
 // itself if hot is null) of the kDraftScreenK largest z[r][i] by (value desc, i asc; -0 below +0), best first.
 // 256 <= T, T % 8 == 0, T <= 262,144.
+#if FP4_SM80
+// `work`: draft_hot_work_bytes(rows) bytes of device memory (the 8 x 32 local bests of every row: key and row index).
+constexpr size_t draft_hot_work_bytes(int rows) { return size_t(rows) * 8 * kDraftScreenK * 8; }
+cudaError_t draft_hot_select(const float* z, int T, int rows, const int* nrows, const int* hot, int* sid, void* work,
+#else
 cudaError_t draft_hot_select(const float* z, int T, int rows, const int* nrows, const int* hot, int* sid,
+#endif
                              cudaStream_t stream, bool pdl = true);
 
 // The drafter's own matrices (fc and the 9 products of each layer; not hidden_projection) converted IN PLACE to
@@ -127,6 +146,9 @@ cudaError_t draft_compress(DraftModel& m, void* scratch, cudaStream_t stream);
 // through the host). M % 16 == 0, K % 256 == 0.
 cudaError_t nvfp4_compress(const uint16_t* w, int M, int K, void* scratch, cudaStream_t stream, ProdMatrix* out,
                            bool search = false);
+// The same beside w, which stays as it is: codes and scales in `buffer` (device, 256-byte aligned, nvfp4_bytes(M, K)).
+constexpr size_t nvfp4_bytes(int M, int K) { return static_cast<size_t>(M) * K / 2 + static_cast<size_t>(M) * K / 16; }
+cudaError_t nvfp4_copy(const uint16_t* w, int M, int K, void* buffer, cudaStream_t stream, ProdMatrix* out, bool search = true);
 // Fills `buffer` (device, 256-byte aligned, draft_screen_bytes()) from m.w.lm_head and sets m.screen. Synchronises
 // `stream` once (the matrix scale goes through the host). Call at load, after draft_model, outside any capture.
 // hot > 0: the hot-vocabulary screen (draft_hot_rows(hot) rows of the same codes and scales as the full screen; the

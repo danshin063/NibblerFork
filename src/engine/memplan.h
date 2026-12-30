@@ -35,6 +35,9 @@ namespace fp4::engine {
 inline constexpr double kKvAutoMinGiB = 4.0;
 inline constexpr double kKvAutoMaxGiB = 16.0;
 inline constexpr double kKvAutoReserveGiB = 6.0;
+// A discrete card (SystemMemory::discrete, the CMP 170HX with 64 or 80 GiB) has no display and nothing else to hold.
+inline constexpr double kKvAutoMaxDiscreteGiB = 32.0;
+inline constexpr double kKvAutoReserveDiscreteGiB = 3.0;
 inline constexpr double kKvAutoFloorGiB = 1.0;
 inline constexpr double kKvAutoHeadroomGiB = 1.0;
 // Auto snapshot pool (CoreOptions::snapshots -1): 32 entries (~2.4 GiB pinned), 64 when the auto KV pool grew (more

@@ -58,10 +58,17 @@ const DeviceInfo& device() { return g_device; }
 Result<DeviceInfo> start(const StartOptions& options) {
     // Plain words for the two ways a start fails on another laptop before anything is checked (docs/spec/15 2.1:
     // the device needs driver 616.41 or later; the driver must support the CUDA runtime this build talks to).
+#if FP4_SM80
+    constexpr const char* kNotThisGpu = "this build runs only on the NVIDIA CMP 170HX (GA100, compute capability 8.0)";
+    auto too_old = [](int driver, int runtime) {
+        return fail("the NVIDIA driver is too old: it supports CUDA {}.{}, this build needs CUDA {}.{}. Install an "
+                    "NVIDIA driver for CUDA {}.{} or later, then start again",
+#else
     constexpr const char* kNotN1X = "this build runs only on the NVIDIA N1X (compute capability 12.1)";
     auto too_old = [](int driver, int runtime) {
         return fail("the NVIDIA driver is too old: it supports CUDA {}.{}, this build needs CUDA {}.{}. Update the NVIDIA "
                     "driver to 616.41 or later (one for CUDA {}.{}: NVIDIA app > Drivers), then start again",
+#endif
                     driver / 1000, driver % 1000 / 10, runtime / 1000, runtime % 1000 / 10, runtime / 1000,
                     runtime % 1000 / 10);
     };
@@ -69,12 +76,23 @@ Result<DeviceInfo> start(const StartOptions& options) {
     FP4_CUDA(cudaDriverGetVersion(&driver));    // neither call creates a context
     FP4_CUDA(cudaRuntimeGetVersion(&runtime));
     if (driver == 0)
+#if FP4_SM80
+        return fail("no NVIDIA driver was found (is the kernel module loaded? try nvidia-smi); {}", kNotThisGpu);
+    // CUDA's minor versions are compatible with the driver of the same major version (GPU code here is compiled for 8.0,
+    // no PTX left to translate); a feature the driver does not know fails by itself with cudaErrorCallRequiresNewerDriver.
+    if (driver / 1000 < runtime / 1000) return too_old(driver, runtime);
+#else
         return fail("no NVIDIA driver was found: install the NVIDIA driver 616.41 or later; {}", kNotN1X);
     if (driver < runtime) return too_old(driver, runtime);
+#endif
     auto early = [&](cudaError_t status, std::string_view what) -> Result<void> {
         if (status == cudaErrorInsufficientDriver || status == cudaErrorCallRequiresNewerDriver)
             return too_old(driver, std::max(runtime, CUDART_VERSION));
+#if FP4_SM80
+        if (status == cudaErrorNoDevice) return fail("no NVIDIA GPU was found: {}", kNotThisGpu);
+#else
         if (status == cudaErrorNoDevice) return fail("no NVIDIA GPU was found: {}", kNotN1X);
+#endif
         return check(status, what);
     };
     // The waiting policy is fixed when the context is created, so it must be set before any other call.
@@ -82,7 +100,11 @@ Result<DeviceInfo> start(const StartOptions& options) {
     FP4_TRY(early(cudaSetDeviceFlags(flags), "cudaSetDeviceFlags"));
     int count = 0;
     FP4_TRY(early(cudaGetDeviceCount(&count), "cudaGetDeviceCount"));
+#if FP4_SM80
+    if (count < 1) return fail("no NVIDIA GPU was found: {}", kNotThisGpu);
+#else
     if (count < 1) return fail("no NVIDIA GPU was found: {}", kNotN1X);
+#endif
     FP4_TRY(early(cudaSetDevice(0), "cudaSetDevice"));
     FP4_TRY(early(cudaFree(nullptr), "cudaFree(nullptr)"));   // creates the context now, not inside the first timed call
 
@@ -97,9 +119,16 @@ Result<DeviceInfo> start(const StartOptions& options) {
     FP4_CUDA(cudaDeviceGetAttribute(&d.l2_bytes, cudaDevAttrL2CacheSize, 0));
     FP4_CUDA(cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, 0));
     FP4_CUDA(cudaDeviceGetAttribute(&can_map, cudaDevAttrCanMapHostMemory, 0));
+#if FP4_SM80
+    // The hyper-connection and n-gram kernels keep 48 CTAs resident at once (hc.h kCtas), one per SM.
+    if (d.cc_major != 8 || d.cc_minor != 0 || integrated || !can_map || d.sms < 48)
+        return fail("{}; this computer's GPU is '{}' (compute capability {}.{}, {} SMs, integrated {}, can map host memory {})",
+                    kNotThisGpu, d.name, d.cc_major, d.cc_minor, d.sms, integrated, can_map);
+#else
     if (d.cc_major != 12 || d.cc_minor != 1 || !integrated || !can_map)
         return fail("{}; this computer's GPU is '{}' (compute capability {}.{}, integrated {}, can map host memory {})",
                     kNotN1X, d.name, d.cc_major, d.cc_minor, integrated, can_map);
+#endif
     d.driver_version = driver;
     d.runtime_version = runtime;
     FP4_CUDA(cudaMemGetInfo(&d.cuda_free, &d.cuda_total));

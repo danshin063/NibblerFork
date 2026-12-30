@@ -20,6 +20,7 @@ struct SystemMemory {
     uint64_t ram_installed = 0;    // the memory modules (GetPhysicallyInstalledSystemMemory); 0: unknown
     bool unified = false;          // the GPU's memory and the RAM are ONE pool (DGX Spark under Linux): cudaMalloc and
                                    // pinned host memory both come out of ram_free. Windows never sets it
+    bool discrete = false;         // a card with its own memory (the CMP 170HX): the share is all of it, nothing can be set
     // Linux (gpu::system_memory in device_linux.cpp): ram_total and ram_free are MemTotal and MemAvailable of
     // /proc/meminfo; shared_segment and shared_used are 0 (pinned memory has no limit of its own). The rest:
     //   unified (there is no /dev/dxg: native Linux, the DGX Spark): share = ram_installed = ram_total and

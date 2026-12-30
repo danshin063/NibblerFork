@@ -4,6 +4,8 @@
 // prompt chunk graphs (A16), the launch with a spin wait on the mapped done word, the debug graph of ref_match, the
 // per-family profile and the state fingerprints of the identity tests.
 #include "src/engine/core.h"
+#include "src/engine/expertmove.h"
+#include "src/engine/expertplan.h"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -14,6 +16,7 @@
 #endif
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cstdlib>
 #include <atomic>
@@ -24,10 +27,16 @@
 #include <cstdio>
 #include <cstring>
 #include <format>
+#include <map>
+#include <thread>
+#include <numeric>
+#include <utility>
 #include <vector>
 
 #include "src/engine/kernels.h"
+#include "src/engine/mtp.h"
 #include "src/engine/memplan.h"
+#include "src/engine/policy.h"
 #include "src/gpu/arena.h"
 #include "src/gpu/gpu.h"
 #include "src/gpu/kernels.h"
@@ -44,12 +53,14 @@
 #include "src/kern/prod/prod.h"
 #include "src/kern/qsa/qsa.h"
 #include "src/load/loader.h"
+#include "src/load/mtp.h"
 
 namespace fp4::engine {
 namespace {
 
 constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
-constexpr int kH = 2048, kW = 8192;
+constexpr int kH = dims::kHidden, kW = 4 * kH;
+constexpr int kGdnLayers = dims::kGdnLayers, kExpertsPerRow = kern::kMoeTopK;
 constexpr int kRows = kMaxWide;                                // rows of the largest window (a wide copy round): the
                                                                // control block's and head results' row arrays; the row
                                                                // buffers are sized for Impl::rows_max
@@ -60,14 +71,18 @@ constexpr int kWS = kMaxWindowSlots;
 constexpr int kQsaSlots = 32;
 constexpr int kLeafCap = 16;
 static_assert(kWS <= kQsaSlots && kMaxWindow <= kQsaSlots);   // a wide window holds one slot and no leaves
-constexpr int kGdnProj = 32 + 32 + gdn::kQkv + gdn::kValue;   // [a | b | qkv | z] = 12,352 outputs
-constexpr int kOffA = 0, kOffB = 32, kOffM = 64, kOffZ = 64 + gdn::kQkv;
+constexpr int kGdnProj = 2 * gdn::kHeads + gdn::kQkv + gdn::kValue;   // [a | b | qkv | z] = 12,352 outputs
+constexpr int kOffA = 0, kOffB = gdn::kHeads, kOffM = 2 * gdn::kHeads, kOffZ = kOffM + gdn::kQkv;
 constexpr int kX16Rows = 16;                                  // windows from this many rows feed 16-bit product rows
 constexpr int kRingRows = 48;                                  // PLE ring rows per slot (>= 9 + kMaxWindow, spec 06 6);
                                                                // with wide copy rounds 9 + wide (Impl::ring_rows)
 constexpr int kPleRingRows = 1024 + 9;                          // the PLE prompt ring: 1,024-row sub-chunks (33.8 MB)
-constexpr size_t kExpertBytes = 1769472;                       // one routed expert: codes + scales of gate, up, down
+constexpr size_t kExpertBytes = kern::kMoeExpertBytes;                       // one routed expert: codes + scales of gate, up, down
 constexpr int kTapLd = kern::kDraftTapWidth;                   // a row of taps: [5][2048] f32
+// DFlash 2 tap k is taken behind the attention read of this layer: Qwen4 taps that read, Flash-Next the streams it has just folded the
+// layer before into.
+constexpr int tap_layer(int k) { return kern::kDraftTapLayers[k] + (FP4_FLASH_NEXT ? 1 : 0); }
+static_assert(tap_layer(4) < kLayers);
 constexpr int kMaxChunk = kChunkBuckets[kChunkBucketCount - 1];
 // A snapshot point at most this far before a read's end is taken inside the chunk that covers it (README "Snapshot
 // inside the chunk"): the rings are positional and the rows past the point must not push out what a resume at the
@@ -133,6 +148,7 @@ struct Control {
     kern::DraftSample dsamp[kWS];   // speculative sampling: per drafted slot, draw the drafts from q (WindowIn::spec)
     int32_t hn[kRows / 32];         // a wide window (more than 32 rows): live rows of each 32-row head slice
     int32_t dcn[kRows / 32];        // ... and of each 32-row DFlash ring commit slice
+    int32_t mnext[kWS];             // MTP, prompt windows: the token after each slot's last row
 };
 static_assert(offsetof(Control, ids) % 16 == 0 && offsetof(Control, gslot) % 16 == 0 && offsetof(Control, prow) % 16 == 0);
 
@@ -145,12 +161,16 @@ struct ChunkControl {
     int32_t tap_off;                // taps of row r go to ring tap row r + tap_off (if in [0, kRingTapRows))
     int32_t pos3_on;                // 1: the rows' positions are pos3's (a media span touches the chunk)
     int32_t snap;                   // k > 0: the job's snapshot point follows row k - 1 (= gslot[0].snap; snapshot_tail)
-    int32_t pad[12];
+    int32_t n4;                     // MTP: 4 x nrows
+    int32_t pad[11];
     gdn::Slot gslot[1];
     qsa::Slot qslot[1];
     int32_t ids[kMaxChunk];
     ple::Row prow[kMaxChunk];
     int32_t pos3[kMaxChunk][kPos3Words];
+#if FP4_FLASH_NEXT
+    int32_t next[kMaxChunk];        // MTP: the token after each row
+#endif
 };
 static_assert(offsetof(ChunkControl, ids) % 16 == 0 && offsetof(ChunkControl, prow) % 16 == 0 &&
               offsetof(ChunkControl, pos3) % 16 == 0);
@@ -229,7 +249,7 @@ struct ScoreIo {
 static_assert(kScoreTop == kScoreK);
 constexpr int kScoreBlocks = kChunkBuckets[kChunkBucketCount - 1] / kScoreBlock;
 // ScoreIo::ctl: [0] has_gather, [1 + b] live rows of head block b, [kScoreSub + q] live rows of 32-row group q
-constexpr int kScoreSub = 1 + kScoreBlocks, kScoreCtlWords = 640;
+constexpr int kScoreSub = 1 + kScoreBlocks, kScoreCtlWords = FP4_FLASH_NEXT ? 1280 : 640;
 static_assert(kScoreSub + kChunkBuckets[kChunkBucketCount - 1] / 32 <= kScoreCtlWords);
 
 // Stage 2 per layer (convert_stage2): the model layers whose o_proj (kStageAttnO) and shared expert (kStageShared)
@@ -484,6 +504,12 @@ struct Core::Impl {
 
     // DFlash 2 (design section 7)
     bool drafter = false;
+    int mtp = 0;                              // Qwen3.8-Flash-Next's own drafts (mtp.h) per round; 0: off or not in the checkpoint
+    bool dflash2 = false;                     // NIBBLER_FLASH_DRAFTER=dflash2: the DFlash 2 drafter instead of them
+    int mtp_many = 3;                         // the same in a round that drafts for several slots (NIBBLER_MTP_MANY; 4 at once: 177 tok/s with 3, 163 with 5)
+    int mtp_steps(int drafted) const { return drafted > 1 ? std::min(mtp, mtp_many) : mtp; }
+    std::vector<int32_t> mtp_page;            // MTP: per slot a page for guesses beyond its last one
+    std::vector<int32_t> next_id;             // per slot the token after the piece read next (Core::next_token), -1: unknown
     kern::DraftModel dmodel{};
     kern::DraftRings rings{};
     void* draft_scratch = nullptr;
@@ -515,7 +541,7 @@ struct Core::Impl {
 
     // prompt chunks (design A16): buffers for chunk_cap rows
     int chunk_cap = 0, chunk_graphs = 0;
-    float *cR = nullptr, *cX = nullptr, *cY = nullptr, *cWv = nullptr, *cproj = nullptr;
+    float *cR = nullptr, *cX = nullptr, *cY = nullptr, *cWv = nullptr, *cproj = nullptr, *cgdn_o = nullptr;
     uint16_t* cR16 = nullptr;                 // prompt_r16: cR's bytes as BF16 streams [chunk_cap][8192]
     float *cqn = nullptr, *ciq = nullptr, *cscores = nullptr, *crwin = nullptr;
     int32_t* csel = nullptr;
@@ -539,7 +565,7 @@ struct Core::Impl {
     ForkEvents ple_ev;
     uint16_t* emb_x = nullptr;                // [chunk_cap][2048] BF16: a chunk's image rows (ids >= kVocab, vision.md 2)
     float *cple_K = nullptr, *cple_V = nullptr;
-    void *hc_cwork = nullptr, *moe_pbase = nullptr;
+    void *hc_cwork = nullptr, *moe_pbase = nullptr, *share_base = nullptr;
     // Shared prompt scratch (README "Shared prompt scratch"): cproj, cX, emb_x, qsa's qn / iq / sel, cple_V and the
     // MoE prompt scratch in one region, by phase (share_plan). NIBBLER_SCRATCH_SHARE=0 (read once at open) and
     // NIBBLER_W4_HESS: separate buffers as before. share_note: why not, for the start report.
@@ -576,8 +602,8 @@ struct Core::Impl {
     int32_t* force_host = nullptr;            // [40][8], mapped; force_dev points at its device view
     int32_t* xstat_host = nullptr;            // NIBBLER_TRIM_STATS: [40][32][8] every row's experts, mapped
     int32_t* xstat_dev = nullptr;
-    uint8_t* route_host = nullptr;            // [32][40][8] every row's routed experts of the last full window, mapped
-    uint8_t* route_dev = nullptr;             // (written by the MoE's top-k kernel: MoeLayer::route, GET /api/routes)
+    kern::MoeRoute* route_host = nullptr;     // [32][40][8] every row's routed experts of the last full window, mapped
+    kern::MoeRoute* route_dev = nullptr;      // (written by the MoE's top-k kernel: MoeLayer::route, GET /api/routes)
 
     // graphs: per bucket the prompt form (no head), the full round (head, accept, commits) and the full round with
     // the drafter block for 1, up to 4 and up to 8 slots; per chunk bucket the prompt chunk, whole and in parts; the
@@ -619,8 +645,12 @@ struct Core::Impl {
         // images (docs/design/vision.md 3): text cells sit at cell + delta (qsa::Slot::delta of every window entry);
         // media_end: the end of the last span read, a window row's group start must not lie below it
         int delta = 0, media_end = 0;
+        int guessed = 0;                    // MTP: `guess` holds this many drafts made in the slot's last round
+        int32_t guess[kDraftCount]{};
+        int source = -1, source_age = 0;    // WindowIn::source after the last window that had one, and the tokens written since
     };
     std::vector<SlotState> slot;
+    uint64_t g_seen[kDraftCount]{}, g_hit[kDraftCount]{};   // MTP drafts by place: those whose forerunners were all right, and the right ones
     std::vector<int> free_pages;
     std::vector<int> page_ref;      // [kv_pages]
 
@@ -658,6 +688,7 @@ struct Core::Impl {
         int part = 0;       // next part of the current chunk (0: the chunk has not started)
         int c = 0, b = 0;   // rows and bucket of the current chunk
         int end = 0, ring_base = 0;
+        int next = -1;                        // the token after the last one, -1: unknown (Core::next_token)
         bool w4 = false;    // prompt_k8_min: this read runs the NVFP4 chunk graphs
         // images (MediaPlan): every span of the sequence and its device rows; empty: text only
         std::vector<MediaSpan> spans;
@@ -674,8 +705,39 @@ struct Core::Impl {
     bool have_logits = false;
     int logit_rows = 0, last_bucket = 0;
     double launch_us = 0, wait_us = 0;
+    bool rounds_on = false;                                     // NIBBLER_ROUND_LOG=1
+    std::map<std::array<int, 3>, std::pair<int, double>> rounds_by;   // {slots, slots drafted for, rows}: count, ms
+    void round_log();
 
     // byte model per family
+    // NIBBLER_STAGE_TIMES=1 (measurement only): the rounds of up to 32 rows run kernel by kernel, not as a graph, with an event after
+    // every stage; the sums go to the log with the experts' lines. The same kernels in the same order, a little slower.
+    struct StageTimes {
+        struct Sum {
+            const char* name;
+            double ms;
+            uint64_t n;
+        };
+        bool on = false, live = false;   // live: record() enqueues such a round now (else it is being captured: no marks)
+        std::vector<cudaEvent_t> ev;
+        std::vector<const char*> label;   // of ev[0 .. size)
+        struct Of {
+            std::vector<Sum> sums;
+            uint64_t rounds = 0, rows = 0;
+            double ms = 0;
+        } of[kBucketCount],       // by the round's graph: 1 .. 32 rows
+            chunk[kChunkBucketCount];   // prompt chunks, by their rows; one of these counts a whole chunk or a part of it
+        ~StageTimes() {
+            for (cudaEvent_t e : ev) cudaEventDestroy(e);
+        }
+    } st_times;
+    Result<void> tune_products();                // the dense products' launch shapes, timed on this card (NIBBLER_PROD_TUNE)
+    Result<void> stage_mark(const char* name);   // what ran since the last mark was `name`
+    Result<void> stage_round(int rows, int draft_slots, int live_rows);
+    Result<void> stage_chunk(int b, int live_rows, int l0, int l1, bool nv4);
+    template <class F>
+    Result<void> stage_run(StageTimes::Of& f, int live_rows, F&& run, double timeout_ms = 0);
+    void stage_log();
     double fam_bytes[kFamilies]{};
     int fam_kernels[kFamilies]{};
 
@@ -684,6 +746,137 @@ struct Core::Impl {
     void snap_layout();
     Result<void> layout(bool dry, size_t* total);
     Result<void> relayout();
+#if FP4_FLASH_NEXT
+    Result<void> place_experts(load::LoadOptions& lo, load::LoadPlan& plan, double mine);
+    ExpertPlan xplan;                         // which experts are on the card
+    uint64_t* xwhere = nullptr;               // device [kLayers][kMoeExperts]: their addresses; nullptr: all on the card, in order
+    // Experts changing places by use (expertmove.h). A round of moves: after a window the copies start on two streams of their own
+    // (one per direction, PCIe carries both at once) into spare blocks nobody reads; before a later window, when they have landed,
+    // the new addresses go to xwhere on the main stream, so that no window sees half a change.
+    // MTP drafts (mtp.h): the model's own draft block, after every window and prompt chunk
+    int x_layers = kLayers;                   // layers of experts: the model's, and one more with MTP
+    std::string mtp_note;
+    hc::Module mtp_attn{}, mtp_mlp{}, mtp_mixer{};
+    QsaLayer mtp_q{};
+    kern::MoeLayer mtp_moe{};
+    kern::ProdMatrix mtp_fh{}, mtp_fe{};
+    const uint16_t *mtp_wh = nullptr, *mtp_we = nullptr;
+    MtpTables* mt = nullptr;
+    float *mR = nullptr, *mE = nullptr;       // [rows][kW], [rows][kH]: the block's own streams, the embedding part
+    uint16_t *mxh = nullptr, *mxe = nullptr;  // [4 rows][kH], [rows][kH]
+    float *mRb = nullptr, *mXb = nullptr, *mYb = nullptr, *mWb = nullptr;   // one row per drafted slot
+    float *mlogits = nullptr, *mtail = nullptr, *ms2 = nullptr;             // [slots][vocab]; the guesses' TAILs; the experts' weight_scale_2
+    uint16_t* mtp_sh = nullptr;               // the shared expert's gate and up, interleaved
+    HeadHost* mhead = nullptr;                // device
+    bool head4 = true;                        // the drafts' head on an NVFP4 copy of lm_head, its best ids scored exactly; NIBBLER_DRAFT_HEAD4=0: lm_head
+    void* mhead4 = nullptr;
+    kern::ProdMatrix mtp_lm{};
+    kern::MoeRoute *mroute_host = nullptr, *mroute_dev = nullptr;   // [drafts][slots][picks]: the drafting steps' experts
+    int draft_cap() const { return std::min(kDraftTier[draft_tiers - 1], ws); }
+    Result<void> mtp_experts();
+    void cpu_mail(kern::MoeLayer& M) const {   // a layer of a round: its experts in RAM go to the CPU
+        if (!cpu_pool) return;
+        M.mail = mail_dev, M.mail_state = mail_state, M.mail_pcie = cpu_pcie;
+        M.card_lo = reinterpret_cast<uint64_t>(arena->device_base()), M.card_hi = M.card_lo + arena->device_capacity();   // lent blocks too
+    }
+    Result<void> record_mtp(int rows, bool full, int drafted);
+    std::unique_ptr<ExpertMover> mover;       // null: all on the card, or a plan only
+    gpu::Stream x_in, x_out;                  // RAM -> card, card -> RAM
+    cudaEvent_t x_in_done = nullptr, x_out_done = nullptr;
+    uint64_t* xwhere_host = nullptr;          // pinned: what xwhere holds, or will after the copy queued last
+    std::vector<uint64_t> x_before;           // the counts of earlier runs
+    std::string x_file;                       // where they are kept; empty: nowhere
+    int x_windows = 0;                        // since the counts were saved
+    uint8_t* expert_at(ExpertMover::Place p, bool host) const;
+    Result<void> experts_open();
+    Result<void> experts_settle();            // before a window: moves that have landed take effect
+    // The prompt path's buffers while no prompt is read: copies of the most used experts in RAM (ExpertMover::lend). job_start()
+    // takes them back before anything of the prompt path is queued. Only with NIBBLER_LEND=1: a copy costs 0.4 ms of PCIe and saves
+    // about two reads of 0.09 ms before the next prompt takes the block back (code 148 -> 125 tok/s, edits 225 -> 191, report 20261223-155738)
+    static constexpr int kLendStep = 64;      // copies per window at most: ~30 ms of PCIe
+    std::vector<uint8_t*> lend_at;            // the blocks
+    cudaEvent_t lend_done = nullptr;
+    uint64_t lend_copies = 0;
+    int lend_wait = 0;                        // windows until full blocks are looked at again
+    void lend_area(void* p, size_t bytes) {
+        for (size_t o = 0; p && o + kExpertBytes <= bytes; o += kExpertBytes) lend_at.push_back(static_cast<uint8_t*>(p) + o);
+    }
+    Result<void> lend_close();
+    // the experts every token of a slot's text chose ([slot][position][kLayers][picks], 0xFFFF: not known), for text that is copied
+    static constexpr int kAhead = 512, kAheadAge = 64;   // tokens looked ahead; tokens a lost copy is still believed in
+    std::vector<std::vector<uint16_t>> x_text;
+    kern::MoeRoute *croute_host = nullptr, *croute_dev = nullptr;   // mapped [chunk_cap][kLayers][picks]: MoeLayer::route of the chunk graphs
+    uint64_t cp_all = 0, cp_same = 0, cp_rows = 0;
+    void text_store(int s, int pos, int rows, const kern::MoeRoute* from);
+    void text_ahead();
+    Result<void> experts_count(int rows, std::span<const WindowIn> in, std::span<const WindowOut> out);     // after a window: its choices, and the next moves
+    Result<void> experts_count_chunk(int rows, int wait_rounds);   // the same after a whole prompt chunk (xcount_host)
+    // Prompt chunks of kStageRows rows and more, whole: one graph per layer, and beside it the experts in RAM that the next layers
+    // will probably choose are copied to the card (x_in: the copy engine, no kernel), each once per chunk. Without that the expert
+    // kernel reads each over PCIe again for every 32 rows while the card waits (2026-12-23: 12 ms per layer of 4,096 rows on the
+    // card, 703 ms from RAM). xstage holds the addresses these graphs read: the card's, the staged copies', or the RAM's for an
+    // expert nobody expected (read as before), so a wrong guess costs time, never the answer.
+    static constexpr double kSmallKvGiB = 2.0;   // CoreOptions::small_kv
+    static constexpr int kMtpDefault = 7;     // NIBBLER_MTP; 2026-12-23: 3 -> 5 -> 7 drafts, code 127 -> 138 -> 142 tok/s, edits 200 -> 205 -> 207
+    static constexpr int kStageRows = 1024, kStageBlocks = 256;   // 256 blocks: 0.66 GiB, about two layers' experts in RAM
+    int stage_blocks = 0;                     // NIBBLER_EXPERT_PREFETCH=<blocks>, 0 = off
+    uint8_t* stage_x = nullptr;               // [stage_blocks] experts
+    uint64_t *xstage = nullptr, *xstage_host = nullptr;   // [kLayers][kMoeExperts]
+    StageRing stage_ring;
+    std::array<cudaEvent_t, kLayers> ev_staged{}, ev_layer{};   // a layer's copies are there; its kernels have ended
+    std::array<gpu::Graph, kLayers> g_layer[kChunkBucketCount];
+    bool rec_stage = false;                   // record_chunk: read xstage instead of xwhere
+    uint64_t staged_n = 0, staged_used = 0, unstaged_reads = 0;
+    std::vector<uint8_t> staged_now;          // [kLayers * kMoeExperts]: copied for the current chunk
+    bool staged_bucket(int b) const { return stage_blocks > 0 && xplan.in_ram > 0 && kChunkBuckets[b] >= kStageRows; }
+    Result<void> run_layers(int b, int rows, int next);
+    // The experts of the first kPreLayers layers of the read's next chunk, copied while the last layers of this one compute: without
+    // that layer 1 of every chunk waited ~200 ms for its own copies, behind a round of moves (2026-12-26). NIBBLER_EXPERT_PRE=0: off.
+    static constexpr int kPreLayers = 2;
+    struct Pre {
+        int expert, block;   // layer * kMoeExperts + expert; the ring's block
+    };
+    std::vector<Pre> pre_staged;   // empty: nothing was copied for the chunk that comes next
+    cudaEvent_t ev_pre = nullptr;
+    bool x_pre = true;
+    // An expert is copied ahead if it is expected in so many rows of the chunk (NIBBLER_EXPERT_LEAST). The copies, not the
+    // products, are what a chunk waits for: 21 400 tokens read at 1842 / 1886 / 2033 tok/s with 0.3 / 1.5 / 6 (2026-12-23); 31 800 at
+    // 2526 / 2675 / 2490 with 6 / 16 / 40 (2026-12-26): 16 leaves out copies nobody uses, 40 too many that many rows then read from RAM.
+    double stage_least = 16;
+    // NIBBLER_EXPERT_LOG=1: a line per stretch of windows between two resets or reads: their rows, misses, moves and time
+    bool x_log = false;
+    Clock::time_point x_chunk_t{};           // x_log: where the time between the chunks' kernels goes (job_run)
+    double x_queue_ms = 0, x_first_ms = 0;   // run_layers: until everything was queued; from there to the end of layer 1
+    int by_rows_n[kRows + 1]{};
+    double by_rows_ms[kRows + 1]{};
+#if FP4_FLASH_NEXT
+    // Experts in RAM computed by the CPU (kern::MoeMail); the pool goes first when the engine ends: it reads the arena's pinned memory
+    int cpu_threads = 0, cpu_pcie = 0;
+    kern::MoeMail *mail_host = nullptr, *mail_dev = nullptr;
+    kern::MoeMailState* mail_state = nullptr;   // device
+    std::unique_ptr<kern::CpuPool> cpu_pool;
+    kern::CpuPool::Stats cpu_seen;              // at the last experts_log()
+    // NIBBLER_EXPERT_LOG=1, by the round's graph: what the CPU computed in it and where the experts it lacked had been seen before
+    struct RoundKind {
+        uint64_t rounds = 0, rows = 0, kept = 0, missing = 0, again = 0, read = 0, pairs = 0;
+        double ms = 0;
+        kern::CpuPool::Stats cpu;
+    } kinds[kBucketCount];
+    kern::CpuPool::Stats cpu_round;             // before this round
+    std::vector<uint32_t> x_missed, x_read;     // [layer * experts + expert]: the round that last lacked it, the text whose prompt chose it
+    uint32_t x_round = 0, x_round0 = 0, x_text_no = 1;   // x_round0: the last round before this answer
+#endif
+    bool x_ahead = false;   // NIBBLER_EXPERT_AHEAD=1: text_ahead() on (measured: no gain, see there)
+    std::FILE* x_trace = nullptr;             // NIBBLER_EXPERT_TRACE=file: every choice, to try move policies without a card
+    void experts_trace(int32_t kind, int32_t rows, const void* data, size_t bytes);
+    uint64_t w_n = 0, w_rows = 0, w_miss0 = 0, w_moved0 = 0;
+    double w_ms = 0;
+    void experts_log();
+    int x_hurry = 0;                          // windows after a read in which moves do not wait for their turn
+    Result<void> experts_copy(std::span<const ExpertMover::Move> moves);
+    int32_t *xcount_host = nullptr, *xcount_dev = nullptr;   // mapped [kLayers][kMoeExperts]: MoeLayer::counts of the chunk graphs
+    void experts_save();
+#endif
     Result<void> convert_stage2();
     // gu8: the parts are gate and up of the shared expert, rows interleaved by 8 (moe_interleave_gate_up) on the device
     Result<void> convert_w4(const kern::ProdMatrix& m, kern::ProdMatrix* out, const std::vector<W4Part>& parts = {},
@@ -751,6 +944,82 @@ Result<load::LoadPlan> Core::Impl::configure() {
     if (opt.max_context < 256 || opt.max_context % 256) return fail("max_context must be a multiple of 256");
     load::LoadOptions lo;
     lo.main_dir = std::filesystem::path(opt.model_dir);
+#if FP4_FLASH_NEXT
+    // Not ported yet: wide rounds, score mode, the 4-bit forms of the dense weights, the two-plane head. docs/cmp170hx.md 11.
+    // NIBBLER_STAGE2=gdn,attn: those products in 8 bits; =kv8 or NIBBLER_KV8=1: the KV cells. Off unless asked: no quality gate ran for them.
+    // The drafts come from incoai/Qwen3.8-Flash-Next-DFlash2 (--drafter-dir; tools/flash-next.sh drafter) where its weights are there: code 145
+    // -> 164 tok/s, edits and 4 requests at once as before (report 20261223-183005); else from the model's own MTP block. NIBBLER_FLASH_DRAFTER=
+    // mtp|dflash2 names one (dflash2 without its weights: an error); NIBBLER_MTP=<n> alone means MTP.
+    if (const char* e = std::getenv("NIBBLER_FLASH_DRAFTER"); e && *e) {
+        if (std::string_view(e) != "mtp" && std::string_view(e) != "dflash2") return fail("NIBBLER_FLASH_DRAFTER: {} (mtp, dflash2)", e);
+        dflash2 = std::string_view(e) == "dflash2";
+    } else if (const char* n = std::getenv("NIBBLER_MTP"); !n || !*n) {
+        std::error_code ec;
+        const std::filesystem::path d(opt.drafter_dir);
+        dflash2 = !opt.drafter_dir.empty() && std::filesystem::is_regular_file(d / "config.json", ec) && std::filesystem::is_regular_file(d / "model.safetensors", ec);
+    }
+    opt.drafter = dflash2 && opt.drafter, dflash2 = opt.drafter;
+    opt.wide = 0, opt.prompt_k8 = 0, opt.qsa_key16 = 0, opt.stage2 = 0;
+    if (const char* e = std::getenv("NIBBLER_STAGE2"); e && *e) opt.stage2 = static_cast<int>(stage2_from_env() & (kStageGdn | kStageAttn | kStageKv8));
+    if (const char* e = std::getenv("NIBBLER_KV8"); e && *e == '1') opt.stage2 |= static_cast<int>(kStageKv8);
+    // The experts of a window that are in RAM are computed there (src/kern/cpu) where the processor has AVX2 and 4 cores to spare: code 69 ->
+    // 102 tok/s, edits 63 -> 141 (report 20261223-120233). NIBBLER_CPU_EXPERTS=<threads>|auto|0: 0 = the card reads them over PCIe, whose
+    // answers are the same bits every time (the CPU's sums differ in the last bits, and which experts it gets depends on what ran before). NIBBLER_CPU_PCIE=<percent>: the part of them the card still reads.
+    if (const int n = kern::cpu_pool_threads(); n >= 4 && std::string_view(kern::cpu_expert_kernel()->name) != "base") cpu_threads = n;
+    if (const char* e = std::getenv("NIBBLER_CPU_EXPERTS"); e && *e) {
+        char* end = nullptr;
+        const long n = std::strtol(e, &end, 10);
+        if (std::string_view(e) == "auto") cpu_threads = kern::cpu_pool_threads();
+        else if (*end || n < 0 || n > 64) return fail("NIBBLER_CPU_EXPERTS: {} (threads, auto, 0 = off)", e);
+        else cpu_threads = static_cast<int>(n);
+    }
+    if (const char* e = std::getenv("NIBBLER_CPU_PCIE"); e && *e) {
+        char* end = nullptr;
+        const long n = std::strtol(e, &end, 10);
+        if (*end || n < 0 || n > 100) return fail("NIBBLER_CPU_PCIE: {} (percent)", e);
+        cpu_pcie = static_cast<int>(n);
+    }
+    if (opt.score) return fail("score mode is not there for Qwen3.8-Flash-Next yet (its buffers hold 8 experts per row)");
+    // NIBBLER_PROMPT_CHUNK=<rows> wins over --prompt-chunk; 0 reads prompts in windows of 32 rows: the same bits, slowly
+    if (const char* e = std::getenv("NIBBLER_PROMPT_CHUNK"); e && *e) {
+        char* end = nullptr;
+        const long rows = std::strtol(e, &end, 10);
+        if (*end || rows < 0 || rows > kChunkBuckets[kChunkBucketCount - 1]) return fail("NIBBLER_PROMPT_CHUNK: {} (rows, 0: windows)", e);
+        opt.prompt_chunk = static_cast<int>(rows);
+    }
+    stage_blocks = kStageBlocks;
+    if (const char* e = std::getenv("NIBBLER_EXPERT_PREFETCH"); e && *e) {
+        char* end = nullptr;
+        const long blocks = std::strtol(e, &end, 10);
+        if (*end || blocks < 0 || blocks > 4096) return fail("NIBBLER_EXPERT_PREFETCH: {} (experts, 0 = off)", e);
+        stage_blocks = static_cast<int>(blocks);
+    }
+    if (const char* e = std::getenv("NIBBLER_EXPERT_LEAST"); e && *e) {
+        stage_least = std::atof(e);
+        if (!(stage_least > 0)) return fail("NIBBLER_EXPERT_LEAST: {} (expected rows per chunk, more than 0)", e);
+    }
+    if (const char* e = std::getenv("NIBBLER_EXPERT_LOG"); e && *e == '1') x_log = true;
+#if FP4_FLASH_NEXT
+    if (const char* e = std::getenv("NIBBLER_EXPERT_PRE"); e && *e == '0') x_pre = false;
+#endif
+    if (const char* e = std::getenv("NIBBLER_EXPERT_AHEAD"); e && *e == '1') x_ahead = true;
+    if (const char* e = std::getenv("NIBBLER_EXPERT_TRACE"); e && *e && !(x_trace = std::fopen(e, "wb"))) return fail("NIBBLER_EXPERT_TRACE: cannot write {}", e);
+    if (opt.prompt_chunk < kStageRows) stage_blocks = 0;
+    mtp = kMtpDefault;
+    if (const char* e = std::getenv("NIBBLER_MTP"); e && *e) {
+        char* end = nullptr;
+        const long n = std::strtol(e, &end, 10);
+        if (*end || n < 0 || n > kDraftCount) return fail("NIBBLER_MTP: {} (drafts per round, 0 = off, at most {})", e, kDraftCount);
+        mtp = static_cast<int>(n);
+    }
+    if (const char* e = std::getenv("NIBBLER_MTP_MANY"); e && *e >= '1' && *e <= '7' && !e[1]) mtp_many = *e - '0';
+    if (dflash2) mtp = 0;
+    set_drafter_ms(dflash2 ? 1.5 : 0);
+    lo.mtp = mtp > 0;
+    if (const char* e = std::getenv("NIBBLER_DRAFT_HEAD4"); e && *e == '0') head4 = false;
+#endif
+    if (const char* e = std::getenv("NIBBLER_STAGE_TIMES"); e && *e == '1') st_times.on = true;
+    if (const char* e = std::getenv("NIBBLER_ROUND_LOG"); e && *e == '1') rounds_on = true;
     drafter = opt.drafter;
     if (drafter) lo.drafter_dir = std::filesystem::path(opt.drafter_dir);
     else lo.drafter_dir.clear();
@@ -759,12 +1028,24 @@ Result<load::LoadPlan> Core::Impl::configure() {
     else if (const char* e = std::getenv("NIBBLER_TABLES_GPU"); e && *e) {
         if (std::string_view(e) != "0" && std::string_view(e) != "1") return fail("NIBBLER_TABLES_GPU: {} (0, 1)", e);
         lo.tables_device = std::string_view(e) == "1";
+#if FP4_SM80
+    } else {
+        // A discrete card: every gather from pinned RAM crosses PCIe, so the tables belong into its memory where they
+        // fit (~20.3 GiB beside the ~22 GiB of weights, the engine's buffers and a useful KV pool).
+#if FP4_FLASH_NEXT
+        // Flash-Next's n-gram table is 51 GB: on the card it would take the room of the experts. A token reads a few of its
+        // rows (kilobytes over PCIe), but megabytes of experts: the table stays in the RAM, the card holds experts.
+        lo.tables_device = false;
+#else
+        lo.tables_device = sys.share >= (56ull << 30);
+#endif
+#endif
     }
     chunk_cap = 0;
     for (int b = 0; b < kChunkBucketCount; ++b)
         if (kChunkBuckets[b] <= opt.prompt_chunk) chunk_cap = kChunkBuckets[b], chunk_graphs = b + 1;
     if (opt.prompt_chunk > 0 && chunk_cap != opt.prompt_chunk)
-        return fail("prompt_chunk must be 0 or one of 64, 256, 1024, 4096, 8192, 16384, not {}", opt.prompt_chunk);
+        return fail("prompt_chunk must be 0 or one of 64, 256, 1024, 4096, 8192, 16384{}, not {}", FP4_FLASH_NEXT ? ", 32768" : "", opt.prompt_chunk);
     ctile = std::min(256, std::max(chunk_cap, 1));
     ws = std::min(opt.slots, kWS);   // a window holds distinct slots < opt.slots: kernels never look further
     leaf_cap = std::min(2 * ws, kLeafCap);
@@ -773,7 +1054,7 @@ Result<load::LoadPlan> Core::Impl::configure() {
     if (have_multi)   // tier t serves kDraftTier[t - 1] + 1 .. kDraftTier[t] slots
         while (draft_tiers < kDraftTiers && kDraftTier[draft_tiers - 1] < std::min(opt.slots, kMaxWindowSlots)) ++draft_tiers;
     have_parts = chunk_cap > 0 && opt.chunk_parts;
-    static_assert(kLayers % kChunkParts == 0);
+    static_assert(kLayers % kChunkParts == 0 || FP4_FLASH_NEXT);   // Flash-Next: 12 parts of 4 layers with part_layers 0
     if (have_parts) {   // the part layout (core.h kPartRowLayers; src/engine README "Bigger chunks in thinner parts")
         int n = opt.part_layers;
         if (n < 0) {
@@ -814,6 +1095,9 @@ Result<load::LoadPlan> Core::Impl::configure() {
     const bool snap_auto = opt.snapshots < 0;
     if (snap_auto) opt.snapshots = kSnapAuto;   // more below if the KV pool grows and the RAM has room
     stage2g = (opt.stage2 < 0 ? stage2_from_env() : static_cast<unsigned>(opt.stage2)) & (kStageAvailable | kStageDenseA8 | kStageDenseW4);
+#if FP4_SM80
+    stage2g &= ~kStageMoeA8;   // the W4A8 experts need FP8 tensor products (10.0+): the f16 form on 8.0, as stage 1 runs
+#endif
     a8 = (stage2g & kStageDenseA8) != 0;
     w4 = (stage2g & kStageDenseW4) != 0;
     // NIBBLER_HEAD_APPROX=C (src/kern/head README "Approximate head"): the stage-2 head screens with an NVFP4 copy of the
@@ -852,6 +1136,9 @@ Result<load::LoadPlan> Core::Impl::configure() {
         if (std::string_view(e) != "0" && std::string_view(e) != "1") return fail("NIBBLER_PROMPT_K4X2: {} (0, 1)", e);
         k4x2 = std::string_view(e) == "1";
     }
+#if FP4_SM80
+    k4x2 = false;   // two NVFP4 terms on mxf4nvf4: FP4 tensor products (10.0+)
+#endif
     if (const char* e = std::getenv("NIBBLER_SCORE_FORM"); e && *e) {
         if (std::string_view(e) != "prompt" && std::string_view(e) != "decode")
             return fail("NIBBLER_SCORE_FORM: {} (prompt, decode)", e);
@@ -928,9 +1215,29 @@ Result<load::LoadPlan> Core::Impl::configure() {
     }
     if (!(host_gib >= 0 && host_gib <= 1024)) return fail("host_cache_gib must be 0..1024 GiB, not {}", host_gib);
     if (opt.snapshots == 0) host_gib = 0;   // the host tier keeps conversations of the cache, which needs snapshots
+#if FP4_FLASH_NEXT
+    lo.expert_blocks = true;
+#endif
     auto plan = load::make_plan(lo);
     if (!plan) return fail_with("plan", plan.error());
-    ld_pages = opt.max_context / 256;
+    if (drafter) {
+        const model::DrafterConfig& d = plan->drafter_config;
+        if (d.hidden != kern::kDraftHidden || d.layers != kern::kDraftLayers || d.intermediate != kern::kDraftFF || d.heads != kern::kDraftHeads ||
+            d.kv_heads != kern::kDraftKvHeads || d.head_dim != kern::kDraftHeadDim || d.vocab != kVocab || d.block_size != kern::kDraftBlock)
+            return fail("the drafter in {} is not this model's: hidden {}, {} layers, {} heads, {} key heads (expected {}, {}, {}, {})", opt.drafter_dir,
+                        d.hidden, d.layers, d.heads, d.kv_heads, kern::kDraftHidden, kern::kDraftLayers, kern::kDraftHeads, kern::kDraftKvHeads);
+    }
+#if FP4_FLASH_NEXT
+    if (dflash2) mtp_note = "off, DFlash 2 drafts instead (NIBBLER_FLASH_DRAFTER=mtp: these)";
+    if (mtp && !plan->mtp) mtp_note = "off, this checkpoint has not all of it (" + plan->mtp_why + ")", mtp = 0, lo.mtp = false;
+    if (mtp) {
+        x_layers = kLayers + 1;
+        dead_tail = false;   // the block reads the streams after the last layer
+        have_multi = opt.multi_draft, draft_tiers = 1;
+        while (have_multi && draft_tiers < kDraftTiers && kDraftTier[draft_tiers - 1] < std::min(opt.slots, kMaxWindowSlots)) ++draft_tiers;
+    }
+#endif
+    ld_pages = opt.max_context / 256 + (mtp ? 1 : 0);   // MTP: the guesses' cells may lie behind the context's end
     ld_scores = (opt.max_context / 4 + 3) & ~3;
     if (const char* fq = std::getenv("NIBBLER_GATE_FAKEQ"); std::getenv("NIBBLER_GATE_NULL") || (fq && *fq))
         stage2g &= ~kStageKv8;   // the gate's stage-1 runs (they drop stage 2 after the layout): BF16 pages
@@ -966,6 +1273,9 @@ Result<load::LoadPlan> Core::Impl::configure() {
     size_t mine0 = 0;
     FP4_TRY(layout(true, &mine0));
     snap_layout();
+#if FP4_FLASH_NEXT
+    FP4_TRY(place_experts(lo, *plan, static_cast<double>(mine0)));
+#endif
     weights_device = static_cast<double>(plan->device_bytes());
     pinned_tables = static_cast<double>(plan->mapped_bytes());   // 0 with the tables in the block (tables_gpu)
     device_tables = plan->options.tables_device ? static_cast<double>(plan->table_bytes()) : 0.0;
@@ -982,6 +1292,9 @@ Result<load::LoadPlan> Core::Impl::configure() {
     ask.snapshot_bytes = static_cast<double>(snap_bytes);
     ask.kv_gib = opt.kv_gib > 0 ? opt.kv_gib : 0.0;
     ask.snapshots = snap_auto ? -1 : opt.snapshots;
+#if FP4_SM80
+    if (sys.discrete) ask.kv_auto_max = kKvAutoMaxDiscreteGiB;
+#endif
     if (opt.kv_auto_max > 0) ask.kv_auto_max = opt.kv_auto_max;
     if (opt.snapshots_auto_max > 0) ask.snapshots_auto_max = opt.snapshots_auto_max;
     pool = plan_pool(sys, ask);
@@ -997,6 +1310,719 @@ Result<load::LoadPlan> Core::Impl::configure() {
     engine_device = static_cast<double>(block_mine) + static_cast<double>(16ull << 20);
     return plan;
 }
+
+// The fastest launch shape of the attention kinds' BF16 products for windows, by their own weights on this card (prod.h prod_tune; 1.6 s
+// at the start). The same bits in every shape. NIBBLER_PROD_TUNE=0: the built-in shapes.
+Result<void> Core::Impl::tune_products() {
+    kern::prod_untune();
+    const char* e = std::getenv("NIBBLER_PROD_TUNE");
+    if (e && std::string_view(e) == "0") return {};
+    if (e && *e && std::string_view(e) != "1") return fail("NIBBLER_PROD_TUNE: {} (0, 1)", e);
+    const auto t0 = Clock::now();
+    auto tune = [&](const char* what, const std::vector<kern::ProdMatrix>& m, const float* x, const uint16_t* x16, float* y, int ldy) -> Result<void> {
+        if (m.empty()) return {};
+        for (const int rows : {8, 16, 32}) {
+            const bool half = rows >= kX16Rows;   // as record() feeds them
+            if (rows > rows_max || (half && !x16)) continue;
+            kern::ProdTuned t;
+            FP4_CUDA(kern::prod_tune(m.data(), static_cast<int>(m.size()), half ? kern::XFmt::x16 : kern::XFmt::f32, half ? static_cast<const void*>(x16) : x, m[0].K, y,
+                                     ldy, rows, stream.get(), &t));
+            std::fprintf(stderr, "product shapes: %s, %d rows: %.1f us -> %.1f us (%.0f GB/s): %d chains, %d groups, %d CTAs at most, %d steps per load, %s per SM\n",
+                         what, rows, t.before_us, t.after_us, 2e-3 * m[0].M * m[0].K / t.after_us, m[0].chains, t.launch.groups, t.launch.ctas, t.launch.G,
+                         t.launch.sm == 1 ? "one" : "several");
+        }
+        return {};
+    };
+    std::vector<kern::ProdMatrix> in, out, aq, ao;
+    for (const GdnLayer& g : gdn) {
+        if (g.fused && !g.in8.w && g.in.fmt == kern::WFmt::bf16) in.push_back(g.in);
+        if (!g.out8.w && g.out.fmt == kern::WFmt::bf16) out.push_back(g.out);
+    }
+    for (const QsaLayer& a : qsa) {
+        if (!a.q8.w && a.q.fmt == kern::WFmt::bf16) aq.push_back(a.q);
+        if (!a.o8.w && a.o.fmt == kern::WFmt::bf16) ao.push_back(a.o);
+    }
+    FP4_TRY(tune("linear attention, in", in, X, X16, proj, kGdnProj));
+    FP4_TRY(tune("linear attention, out", out, r, Z16, Y, kH));
+    FP4_TRY(tune("attention, queries", aq, X, X16, q, aq.empty() ? 0 : aq[0].M));
+    if (!out.empty() && !ao.empty() && (ao[0].M != out[0].M || ao[0].K != out[0].K)) FP4_TRY(tune("attention, out", ao, u, Z16, Y, kH));   // else the same shape
+    std::fprintf(stderr, "product shapes: %.2f s\n", seconds_since(t0));
+    return {};
+}
+
+Result<void> Core::Impl::stage_mark(const char* name) {
+    if (!st_times.live) return {};
+    const size_t i = st_times.label.size();
+    if (i == st_times.ev.size()) {
+        cudaEvent_t e;
+        FP4_CUDA(cudaEventCreate(&e));
+        st_times.ev.push_back(e);
+    }
+    FP4_CUDA(cudaEventRecord(st_times.ev[i], stream.get()));
+    st_times.label.push_back(name);
+    return {};
+}
+
+// launch() for a round or a prompt chunk that is not a graph
+Result<void> Core::Impl::stage_round(int rows, int draft_slots, int live_rows) {
+    return stage_run(st_times.of[bucket_index(rows)], live_rows, [&] { return record(rows, true, false, kAll, draft_slots); });
+}
+
+// The first part of a chunk counts it and its rows, the others only add their times.
+Result<void> Core::Impl::stage_chunk(int b, int live_rows, int l0, int l1, bool nv4) {
+    StageTimes::Of& f = st_times.chunk[b];
+    FP4_TRY(stage_run(f, l0 == 0 ? live_rows : 0, [&] { return record_chunk(kChunkBuckets[b], l0, l1, false, nv4); }, kChunkTimeoutMs));
+    if (l0 != 0) --f.rounds;
+    return {};
+}
+
+template <class F>
+Result<void> Core::Impl::stage_run(StageTimes::Of& f, int live_rows, F&& run, double timeout_ms) {
+    StageTimes& t = st_times;
+    t.label.clear();
+    done.reset(0);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    const auto t0 = Clock::now();
+    t.live = true;
+    auto ran = stage_mark("");
+    if (ran) ran = run();
+    t.live = false;
+    if (!ran) return ran;
+    const auto t1 = Clock::now();
+    FP4_TRY(timeout_ms > 0 ? done.wait(1, stream.get(), timeout_ms) : done.wait(1, stream.get()));
+    launch_us = std::chrono::duration<double, std::micro>(t1 - t0).count();
+    wait_us = std::chrono::duration<double, std::micro>(Clock::now() - t1).count();
+    ++f.rounds, f.rows += static_cast<uint64_t>(live_rows), f.ms += (launch_us + wait_us) / 1e3;
+    for (size_t i = 1; i < t.label.size(); ++i) {
+        float ms = 0;
+        FP4_CUDA(cudaEventElapsedTime(&ms, t.ev[i - 1], t.ev[i]));
+        auto at = std::find_if(f.sums.begin(), f.sums.end(), [&](const StageTimes::Sum& x) { return x.name == t.label[i] || !std::strcmp(x.name, t.label[i]); });
+        if (at == f.sums.end()) at = f.sums.insert(at, {t.label[i], 0, 0});
+        at->ms += ms, ++at->n;
+    }
+    return {};
+}
+
+void Core::Impl::stage_log() {
+    for (int b = 0; b < kBucketCount + kChunkBucketCount; ++b) {
+        const bool chunk = b >= kBucketCount;
+        StageTimes::Of& t = chunk ? st_times.chunk[b - kBucketCount] : st_times.of[b];
+        if (!t.rounds) continue;
+        const double n = static_cast<double>(t.rounds);
+        double sum = 0;
+        for (const auto& x : t.sums) sum += x.ms;
+        std::fprintf(stderr, "stages: %d-row %s, %llu rounds of %.1f rows, %.2f ms each, %.2f of them in the stages:\n",
+                     chunk ? kChunkBuckets[b - kBucketCount] : kBuckets[b], chunk ? "prompt chunk" : "graph", static_cast<unsigned long long>(t.rounds),
+                     static_cast<double>(t.rows) / n, t.ms / n, sum / n);
+        for (const auto& x : t.sums)
+            std::fprintf(stderr, "stages:   %-30s %7.3f ms per round %5.1f %%  (%.0f times, %.1f us)\n", x.name, x.ms / n, 100 * x.ms / sum,
+                         static_cast<double>(x.n) / n, 1000 * x.ms / static_cast<double>(x.n));
+        t = {};
+    }
+}
+
+// NIBBLER_ROUND_LOG=1: what a round costs by slots, with and without drafts for the next one, and rows. policy.cpp's tables come from this.
+void Core::Impl::round_log() {
+    if (!rounds_on || rounds_by.empty()) return;
+    std::string t;
+    int slots = -1, drafts = -1;
+    for (const auto& [key, v] : rounds_by) {
+        if (key[0] != slots || key[1] != drafts) slots = key[0], drafts = key[1], t += std::format("\nrounds: {} slots, drafting for {}, rows:ms x count:", slots, drafts);
+        t += std::format(" {}:{:.2f}x{}", key[2], v.second / v.first, v.first);
+    }
+    std::fprintf(stderr, "%s\n", t.c_str() + 1);
+    rounds_by.clear();
+}
+
+#if FP4_FLASH_NEXT
+// Which experts are on the card (expertplan.h). All of them: the plan stays as it is, every expert at its fixed place. Else the
+// plan is made again with a place for each.
+Result<void> Core::Impl::place_experts(load::LoadOptions& lo, load::LoadPlan& plan, double mine) {
+    double card = opt.experts_card;
+    if (const char* e = std::getenv("NIBBLER_EXPERTS_CARD"); card == kExpertsAuto && e && *e)
+        if (!parse_experts_card(e, card)) return fail("NIBBLER_EXPERTS_CARD: {} (auto, all or GiB)", e);
+    ExpertAsk a;
+    a.layers = x_layers, a.experts = kern::kMoeExperts, a.expert_bytes = static_cast<double>(plan.expert_block_bytes);
+    if (plan.expert_block_bytes != kExpertBytes) return fail("an expert has {} bytes, its kernel reads {}", plan.expert_block_bytes, kExpertBytes);
+    const double all = static_cast<double>(plan.regions[plan.expert_card].bytes);
+    a.device_other = static_cast<double>(plan.device_bytes()) - all + mine + static_cast<double>(16ull << 20) + device_before;
+    // int8 KV pages: the same number of tokens in about half the room, the rest for experts
+    if (kv8 && opt.kv_gib <= 0) opt.kv_gib = kKvAutoMinGiB * static_cast<double>(qsa::page_bytes(true)) / static_cast<double>(qsa::page_bytes(false));
+    // The conversation cache at 2 GiB instead of 4 (but room for one whole context): 776 more experts on the card, code +5 %, edits +8 %
+    // (report 20261223-153741). What it drops goes to 8 GiB of RAM and comes back from there. --small-kv 0: as before
+    bool small = opt.small_kv != 0 && sys.discrete && opt.kv_gib <= 0 && card != kExpertsAll;
+    if (const char* e = std::getenv("NIBBLER_SMALL_KV"); e && *e == '0') small = false;
+    if (small) {
+        opt.kv_gib = std::clamp(static_cast<double>(ld_pages + 12) * static_cast<double>(page_b) / kGiB, kSmallKvGiB, kKvAutoMinGiB);
+        const double others = static_cast<double>(plan.mapped_bytes()) + (static_cast<double>(kSnapAuto) * static_cast<double>(snap_bytes)) + 40.0 * kGiB;   // 24 for experts, 16 for the system
+        if (opt.host_cache_gib < 0 && !std::getenv("NIBBLER_HOST_CACHE_GIB") && opt.snapshots != 0 && static_cast<double>(sys.ram_free) > others + 8 * kGiB) host_gib = 8;
+        std::fprintf(stderr, "conversation cache: %.2f GiB on the card, the rest of its room goes to experts; %.0f GiB of RAM behind it (--small-kv 0: 4 GiB on the card)\n", opt.kv_gib, host_gib);
+    }
+    a.kv_gib = opt.kv_gib > 0 ? opt.kv_gib : kKvAutoMinGiB;
+    a.pinned_other = static_cast<double>(plan.mapped_bytes()) + static_cast<double>(snap_bytes) * opt.snapshots + host_gib * kGiB +
+                     static_cast<double>(opt.slots) * opt.max_context * 4 + static_cast<double>(plan.options.slots) * plan.options.block_bytes;
+    a.card_gib = card;
+    // What stays free on the card: everything is allocated at the start, and with 3 GiB of reserve 2.85 GiB stayed unused. The 694 experts
+    // more are worth 4 % (code) and 9 % (edits), report 20261223-122706. NIBBLER_CARD_RESERVE=<GiB>
+    if (sys.discrete) a.reserve_gib = 1.2;
+    if (const char* e = std::getenv("NIBBLER_CARD_RESERVE"); e && *e) {
+        char* end = nullptr;
+        a.reserve_gib = std::strtod(e, &end);
+        if (*end || !(a.reserve_gib >= 0.5 && a.reserve_gib <= 32)) return fail("NIBBLER_CARD_RESERVE: {} (GiB, 0.5 to 32)", e);
+    }
+    MovePolicy policy;
+    if (const char* e = std::getenv("NIBBLER_EXPERT_MOVES"); e && *e) {
+        char* end = nullptr;
+        const long pairs = std::strtol(e, &end, 10), every = *end == ',' ? std::strtol(end + 1, &end, 10) : policy.every;
+        if (*end || pairs < 0 || pairs > 1024 || every < 1 || every > 100000) return fail("NIBBLER_EXPERT_MOVES: {} (pairs[,rounds]; 0 = off)", e);
+        policy.swaps = static_cast<int>(pairs), policy.every = static_cast<int>(every);
+    }
+    if (card == kExpertsAll) policy.swaps = 0;   // nothing to trade: no spare blocks
+    a.device_other += policy.swaps * a.expert_bytes, a.pinned_other += policy.swaps * a.expert_bytes;
+    x_file = (std::filesystem::path(opt.model_dir) / "nibbler-expert-counts.bin").string();
+    if (const char* e = std::getenv("NIBBLER_EXPERT_COUNTS"); e && *e) x_file = std::string_view(e) == "0" ? "" : e;
+    if (!x_file.empty() && std::filesystem::exists(x_file)) {
+        auto c = load_expert_counts(x_file, x_layers, kern::kMoeExperts);
+        const int other = x_layers == kLayers ? kLayers + 1 : kLayers;   // counts of a run with, or without, the MTP block
+        if (!c)
+            if (auto d = load_expert_counts(x_file, other, kern::kMoeExperts)) {
+                const uint64_t all = std::accumulate(d->begin(), d->end(), uint64_t{0});
+                d->resize(static_cast<size_t>(x_layers) * kern::kMoeExperts, all / d->size());   // a new layer: average use
+                c = std::move(d);
+            }
+        if (c) x_before = std::move(*c);
+        else std::fprintf(stderr, "%s: starting without counts\n", c.error().message.c_str());
+    }
+    a.usage = x_before;
+    xplan = plan_experts(sys, a);
+    if (!xplan.ok) return std::unexpected(Error{xplan.error});
+    if (xplan.in_ram == 0) return {};
+    mover = std::make_unique<ExpertMover>(xplan.card, x_layers, kern::kMoeExperts, policy);
+    mover->seed(x_before, kExpertsPerRow);
+    lo.card_blocks = static_cast<uint32_t>(mover->card_blocks()), lo.ram_blocks = static_cast<uint32_t>(mover->ram_blocks());
+    lo.spot.resize(xplan.card.size());
+    for (size_t i = 0; i < lo.spot.size(); ++i) {
+        const ExpertMover::Place at = mover->place(static_cast<int>(i));
+        lo.spot[i] = {at.card, static_cast<uint32_t>(at.block)};
+    }
+    auto again = load::make_plan(lo);
+    if (!again) return fail_with("plan", again.error());
+    plan = std::move(*again);
+    return {};
+}
+
+// A block's address: for kernels (and the copies' card side), or the CPU's for one in RAM.
+uint8_t* Core::Impl::expert_at(ExpertMover::Place p, bool host) const {
+    const load::LoadPlan& pl = w->plan();
+    const load::Region& r = pl.regions[p.card ? pl.expert_card : pl.expert_ram];
+    return static_cast<uint8_t*>(host && !p.card ? r.host : r.ptr) + static_cast<size_t>(p.block) * pl.expert_block_bytes;
+}
+
+// After the load: the table of addresses, the streams of the moves.
+Result<void> Core::Impl::experts_open() {
+    const size_t n = static_cast<size_t>(x_layers) * kern::kMoeExperts;
+    auto t = arena->mapped(n * 8, "mapped: expert addresses");
+    if (!t) return std::unexpected(t.error());
+    xwhere_host = static_cast<uint64_t*>(t->host);
+    for (size_t i = 0; i < n; ++i) xwhere_host[i] = reinterpret_cast<uint64_t>(expert_at(mover->place(static_cast<int>(i)), false));
+    FP4_CUDA(cudaMemcpyAsync(xwhere, xwhere_host, n * 8, cudaMemcpyHostToDevice, stream.get()));
+    FP4_TRY(stream.sync());
+#if FP4_FLASH_NEXT
+    if (cpu_threads) {
+        auto c = arena->mapped(sizeof(kern::MoeMail), "mapped: experts on the CPU");
+        if (!c) return std::unexpected(c.error());
+        mail_host = static_cast<kern::MoeMail*>(c->host), mail_dev = static_cast<kern::MoeMail*>(c->dev);
+        std::memset(mail_host, 0, sizeof(kern::MoeMail));
+        FP4_CUDA(cudaMemsetAsync(mail_state, 0, sizeof(kern::MoeMailState), stream.get()));
+        FP4_TRY(stream.sync());
+        const load::Region& ram = w->plan().regions[w->plan().expert_ram];
+        cpu_pool = std::make_unique<kern::CpuPool>(kern::moe_cpu_mail(mail_host), kern::moe_cpu_sizes(), kern::cpu_expert_kernel(), cpu_threads,
+                                                   static_cast<const uint8_t*>(ram.ptr) - static_cast<const uint8_t*>(ram.host));
+        std::fprintf(stderr, "experts in RAM: computed by %d CPU threads (%s), %d %% of them read by the card\n", cpu_threads, kern::cpu_expert_kernel()->name, cpu_pcie);
+    }
+#endif
+    for (gpu::Stream* s : {&x_in, &x_out}) {
+        auto c = gpu::Stream::create(0);   // the lowest priority: copies give way to the rounds' kernels
+        if (!c) return std::unexpected(c.error());
+        *s = std::move(*c);
+    }
+    if (chunk_cap) {   // before the chunk graphs are captured
+        auto c = arena->mapped(n * 4, "mapped: experts of a prompt chunk");
+        if (!c) return std::unexpected(c.error());
+        xcount_host = static_cast<int32_t*>(c->host), xcount_dev = static_cast<int32_t*>(c->dev);
+        std::memset(xcount_host, 0, n * 4);
+#if FP4_FLASH_NEXT
+        static_assert(sizeof(kern::MoeRoute) == 2);
+        if (x_ahead || x_trace) {
+        const size_t b = static_cast<size_t>(chunk_cap) * kLayers * kExpertsPerRow * sizeof(kern::MoeRoute);
+        auto r = arena->mapped(b, "mapped: experts of a prompt chunk");
+        if (!r) return std::unexpected(r.error());
+        croute_host = static_cast<kern::MoeRoute*>(r->host), croute_dev = static_cast<kern::MoeRoute*>(r->dev);
+        std::memset(croute_host, 0xFF, b);
+        }
+#endif
+    }
+    if (stage_x) {
+        auto c = arena->mapped(n * 8, "mapped: expert addresses");
+        if (!c) return std::unexpected(c.error());
+        xstage_host = static_cast<uint64_t*>(c->host);
+        stage_ring = StageRing(stage_blocks), staged_now.assign(n, 0);
+        FP4_CUDA(cudaEventCreateWithFlags(&ev_pre, cudaEventDisableTiming));
+        for (auto* set : {&ev_staged, &ev_layer})
+            for (cudaEvent_t& e : *set) FP4_CUDA(cudaEventCreateWithFlags(&e, x_log ? cudaEventDefault : cudaEventDisableTiming));
+    }
+    if (x_trace) {
+        std::vector<uint8_t> on(n);
+        for (size_t i = 0; i < n; ++i) on[i] = mover->place(static_cast<int>(i)).card;
+        std::vector<uint64_t> before(x_before);
+        before.resize(n);
+        const int32_t h[6] = {x_layers, kern::kMoeExperts, kExpertsPerRow, static_cast<int32_t>(sizeof(kern::MoeRoute)), mover->card_blocks(), kLayers};
+        std::fwrite("NBLTRC1", 1, 8, x_trace), std::fwrite(h, sizeof h, 1, x_trace);
+        std::fwrite(on.data(), 1, n, x_trace), std::fwrite(before.data(), 8, n, x_trace);
+    }
+    FP4_CUDA(cudaEventCreateWithFlags(&x_in_done, cudaEventDisableTiming));
+    FP4_CUDA(cudaEventCreateWithFlags(&x_out_done, cudaEventDisableTiming));
+    FP4_CUDA(cudaEventCreateWithFlags(&lend_done, cudaEventDisableTiming));
+    mover->lend(static_cast<int>(lend_at.size()));
+    if (!lend_at.empty())
+        std::fprintf(stderr, "experts: while no prompt is read, its buffers hold copies of %zu more (%.2f GiB)\n", lend_at.size(), static_cast<double>(lend_at.size()) * static_cast<double>(kExpertBytes) / kGiB);
+    return {};
+}
+
+Result<void> Core::Impl::experts_settle() {
+    if (!mover) return {};
+    // The copy of the table queued last has long run: a window came after it, and its done word was seen.
+    bool changed = false, landed = !mover->under_way().empty();
+    for (cudaEvent_t e : {x_in_done, x_out_done}) {
+        if (!landed) break;
+        const cudaError_t got = cudaEventQuery(e);
+        if (got == cudaErrorNotReady) landed = false;   // the old addresses hold on; the next window asks again
+        else FP4_TRY(gpu::check(got, "moving experts"));
+    }
+    if (landed) {
+        for (const ExpertMover::Move& m : mover->under_way()) xwhere_host[m.expert] = reinterpret_cast<uint64_t>(expert_at(m.to, false));
+        mover->commit();
+        changed = true;
+    }
+    if (!lend_at.empty() && job.slot < 0) {
+        if (!mover->lending().empty()) {
+            const cudaError_t got = cudaEventQuery(lend_done);
+            if (got != cudaErrorNotReady) {
+                FP4_TRY(gpu::check(got, "copying experts into the prompt buffers"));
+                for (const ExpertMover::Lent& c : mover->lending()) xwhere_host[c.expert] = reinterpret_cast<uint64_t>(lend_at[static_cast<size_t>(c.block)]);
+                mover->lend_land();
+                changed = true;
+            }
+        }
+        if (mover->lending().empty() && (mover->lent() < static_cast<int>(lend_at.size()) || --lend_wait < 0)) {
+            lend_wait = 3;
+            std::vector<int> dropped;
+            const auto copies = mover->lend_pick(kLendStep, &dropped);
+            // No kernel runs now, and those of the next window come after the new table: so a dropped copy's block is free at once
+            for (const int e : dropped) xwhere_host[e] = reinterpret_cast<uint64_t>(expert_at(mover->place(e), false)), changed = true;
+            for (const ExpertMover::Lent& c : copies)
+                FP4_CUDA(cudaMemcpyAsync(lend_at[static_cast<size_t>(c.block)], expert_at(mover->place(c.expert), true), kExpertBytes, cudaMemcpyHostToDevice, x_in.get()));
+            if (!copies.empty()) FP4_CUDA(cudaEventRecord(lend_done, x_in.get()));
+            lend_copies += copies.size();
+        }
+    }
+    if (!changed) return {};
+    FP4_CUDA(cudaMemcpyAsync(xwhere, xwhere_host, static_cast<size_t>(x_layers) * kern::kMoeExperts * 8, cudaMemcpyHostToDevice, stream.get()));
+    return {};
+}
+
+// The prompt path wants its buffers back: no copy runs into them any more, and no address points there.
+Result<void> Core::Impl::lend_close() {
+    if (!mover || mover->lent() == 0) return {};
+    FP4_TRY(x_in.sync());
+    FP4_TRY(stream.sync());   // the table queued last is on the card before its host copy changes
+    for (const int e : mover->lend_end()) xwhere_host[e] = reinterpret_cast<uint64_t>(expert_at(mover->place(e), false));
+    FP4_CUDA(cudaMemcpyAsync(xwhere, xwhere_host, static_cast<size_t>(x_layers) * kern::kMoeExperts * 8, cudaMemcpyHostToDevice, stream.get()));
+    return stream.sync();     // as above, for the moves that may settle next
+}
+
+void Core::Impl::experts_log() {
+    stage_log();
+    if (x_log && (mtp || dflash2) && g_seen[0]) {
+        std::string t;
+        for (int j = 0; j < (mtp ? mtp : kDraftCount); ++j) t += std::format("{}{:.0f} % of {}", j ? ", " : "", g_seen[j] ? 100.0 * static_cast<double>(g_hit[j]) / static_cast<double>(g_seen[j]) : 0.0, g_seen[j]);
+        std::fprintf(stderr, "%s: right drafts by place, given the ones before: %s\n", mtp ? "mtp" : "dflash2", t.c_str());
+        std::fill(std::begin(g_seen), std::end(g_seen), 0), std::fill(std::begin(g_hit), std::end(g_hit), 0);
+    }
+    if (!mover) return;
+    if (x_log && cp_all)
+        std::fprintf(stderr, "experts: %llu tokens copied from the text before, %.0f %% of their choices as there\n", static_cast<unsigned long long>(cp_rows),
+                     100.0 * static_cast<double>(cp_same) / static_cast<double>(cp_all));
+    cp_all = cp_same = cp_rows = 0;
+    if (x_log && w_n)
+        std::fprintf(stderr, "experts: %llu windows, %llu rows, %.1f ms per window, %.2f choices from RAM per row, %.2f pairs moved per window\n",
+                     static_cast<unsigned long long>(w_n), static_cast<unsigned long long>(w_rows), w_ms / static_cast<double>(w_n),
+                     static_cast<double>(mover->misses() - w_miss0) / static_cast<double>(w_rows), static_cast<double>(mover->moved() - w_moved0) / static_cast<double>(w_n));
+#if FP4_FLASH_NEXT
+    if (x_log && cpu_pool) {
+        const kern::CpuPool::Stats n = cpu_pool->stats();
+        if (const double r = static_cast<double>(n.requests - cpu_seen.requests), e = static_cast<double>(n.experts - cpu_seen.experts); r > 0)
+            std::fprintf(stderr, "experts: the CPU computed %.0f in %.0f requests (%.1f rows per expert), %.3f ms per request, %.3f ms per expert, %.1f GB/s of weights\n", e, r,
+                         static_cast<double>(n.rows - cpu_seen.rows) / e, (n.ms - cpu_seen.ms) / r, (n.ms - cpu_seen.ms) / e, e * static_cast<double>(kExpertBytes) / (n.ms - cpu_seen.ms) / 1e6);
+        cpu_seen = n;
+    }
+#endif
+    if (x_log && w_n) {   // what a row costs: the table of policy.cpp was measured on another card
+        std::string t;
+        for (int r = 1; r <= kRows; ++r)
+            if (by_rows_n[r]) t += std::format(" {}:{:.1f}x{}", r, by_rows_ms[r] / by_rows_n[r], by_rows_n[r]);
+        std::fprintf(stderr, "windows by rows, rows:ms x count:%s\n", t.c_str());
+    }
+#if FP4_FLASH_NEXT
+    if (x_log && w_n) {
+        for (int b = 0; b < kBucketCount; ++b) {
+            const RoundKind& k = kinds[b];
+            if (!k.rounds) continue;
+            const double n = static_cast<double>(k.rounds), m = static_cast<double>(std::max<uint64_t>(k.missing, 1)), q = static_cast<double>(std::max<uint64_t>(k.cpu.requests, 1));
+            std::fprintf(stderr, "round kind: %2d-row graph, %.0f rounds, %.1f rows, %.1f kept, %.1f ms; the CPU %.1f ms for %.0f experts in %.1f layers (%.2f rows each, %.1f GB/s); of %.0f missing %.0f %% missed before in this answer, %.0f %% chosen by its prompt; %.0f pairs sent\n",
+                         kBuckets[b], n, static_cast<double>(k.rows) / n, static_cast<double>(k.kept) / n, k.ms / n, k.cpu.ms / n, static_cast<double>(k.cpu.experts) / n, q / n,
+                         static_cast<double>(k.cpu.rows) / static_cast<double>(std::max<uint64_t>(k.cpu.experts, 1)), k.cpu.ms > 0 ? static_cast<double>(k.cpu.experts) * static_cast<double>(kExpertBytes) / k.cpu.ms / 1e6 : 0.0,
+                         m / n, 100 * static_cast<double>(k.again) / m, 100 * static_cast<double>(k.read) / m, static_cast<double>(k.pairs) / n);
+        }
+        std::fill(std::begin(kinds), std::end(kinds), RoundKind{});
+        x_round0 = x_round, ++x_text_no;
+    }
+#endif
+    std::fill(std::begin(by_rows_n), std::end(by_rows_n), 0), std::fill(std::begin(by_rows_ms), std::end(by_rows_ms), 0.0);
+    if (x_log && w_n && !lend_at.empty())
+        std::fprintf(stderr, "experts: %d of %zu lent blocks in use, %llu copies into them so far\n", mover->lent(), lend_at.size(), static_cast<unsigned long long>(lend_copies));
+    w_n = w_rows = 0, w_ms = 0, w_miss0 = mover->misses(), w_moved0 = mover->moved();
+}
+
+// The trace: "NBLTRC1\0", int32 layers, experts, picks, bytes of a route entry, experts on the card, the model's own layers; then one byte per expert (on the
+// card at the start) and its uint64 count of earlier runs; then records of int32 kind, rows and their data: 1 = a window's
+// choices [rows][layers][picks], 2 = a prompt chunk's counts [layers][experts] as int32 (the end of a prompt: kind 3),
+// 4 = the MTP layer's choices [rows][picks], 5 = a slot of the window just written: int32 slot, position, rows kept, source (WindowIn),
+// 6 = the choices of a prompt chunk of at most 2048 tokens [rows][layers][picks], before int32 slot, position.
+void Core::Impl::experts_trace(int32_t kind, int32_t rows, const void* data, size_t bytes) {
+    const int32_t head[2] = {kind, rows};
+    if (std::fwrite(head, sizeof head, 1, x_trace) == 1 && std::fwrite(data, 1, bytes, x_trace) == bytes) return;
+    std::fprintf(stderr, "NIBBLER_EXPERT_TRACE: cannot write on, the trace ends here\n");
+    std::fclose(x_trace), x_trace = nullptr;
+}
+
+#if FP4_FLASH_NEXT
+// The choices of `rows` tokens of slot s from position pos on. What lies behind the slot's position is old: never read.
+void Core::Impl::text_store(int s, int pos, int rows, const kern::MoeRoute* from) {
+    constexpr size_t P = static_cast<size_t>(kLayers) * kExpertsPerRow;
+    x_text.resize(static_cast<size_t>(opt.slots));
+    std::vector<uint16_t>& t = x_text[static_cast<size_t>(s)];
+    if (const size_t need = static_cast<size_t>(pos + rows) * P; t.size() < need) t.resize(need, 0xFFFF);
+    std::memcpy(t.data() + static_cast<size_t>(pos) * P, from, static_cast<size_t>(rows) * P * 2);
+}
+
+// The slots that copy a part of their own text: what its next tokens chose when they were read, the nearest counting most.
+// 512 tokens, 3 uses per token at first, falling to 1 / e in a third of the way. Off by default: in report 20261223-073750 a copied token
+// repeats only 21-24 % of its source's choices (35-65 % in layers 0-7, mostly 5-20 % behind them), edits ran at 60.0 tok/s with it and 62.6
+// without, and no weight, depth or choice of layers did better than the heat alone on that report's trace.
+void Core::Impl::text_ahead() {
+    constexpr size_t P = static_cast<size_t>(kLayers) * kExpertsPerRow;
+    static const std::array<float, kAhead> weight = [] {
+        std::array<float, kAhead> w{};
+        for (int d = 0; d < kAhead; ++d) w[static_cast<size_t>(d)] = 3.f * std::exp(-3.f * static_cast<float>(d) / kAhead);
+        return w;
+    }();
+    mover->ahead_start();
+    if (!x_ahead) return;
+    x_text.resize(static_cast<size_t>(opt.slots));
+    for (size_t s = 0; s < slot.size(); ++s) {
+        const SlotState& st = slot[s];
+        if (st.source < 0 || st.source_age > kAheadAge) continue;
+        const int end = std::min({st.source + kAhead, st.pos, static_cast<int>(x_text[s].size() / P)});
+        for (int p = st.source; p < end; ++p) mover->ahead({x_text[s].data() + static_cast<size_t>(p) * P, P}, kExpertsPerRow, weight[static_cast<size_t>(p - st.source)]);
+    }
+}
+#endif
+
+Result<void> Core::Impl::experts_count(int rows, std::span<const WindowIn> in, std::span<const WindowOut> out) {
+    if (!mover) return {};
+#if FP4_FLASH_NEXT
+    if (croute_host) {   // text_ahead() or the trace wants them; collect() has moved the slots on by `keep`
+        constexpr size_t P = static_cast<size_t>(kLayers) * kExpertsPerRow;
+        x_text.resize(static_cast<size_t>(opt.slots));
+        for (size_t i = 0; i < in.size(); ++i) {
+            const qsa::Slot& q = ctl->qslot[i];
+            text_store(q.state, q.pos0, q.nrows, route_host + static_cast<size_t>(q.row0) * P);
+            const std::vector<uint16_t>& t = x_text[static_cast<size_t>(q.state)];
+            for (int j = 0; in[i].source > 0 && j < out[i].keep; ++j) {   // row j reads the token at source - 1 + j once more
+                const size_t a = static_cast<size_t>(in[i].source - 1 + j) * P, b = static_cast<size_t>(q.pos0 + j) * P;
+                if (a >= b) break;
+                ++cp_rows;
+                for (size_t g = 0; g < P; g += kExpertsPerRow)
+                    for (size_t x = 0; x < kExpertsPerRow; ++x) {
+                        const uint16_t* v = t.data() + a + g;
+                        cp_all += v[0] != 0xFFFF, cp_same += v[0] != 0xFFFF && std::find(v, v + kExpertsPerRow, t[b + g + x]) != v + kExpertsPerRow;
+                    }
+            }
+            if (x_trace) {
+                const int32_t r[4] = {q.state, q.pos0, out[i].keep, in[i].source};
+                experts_trace(5, q.nrows, r, sizeof r);
+            }
+        }
+    }
+#endif
+    if (x_trace) experts_trace(1, rows, route_host, static_cast<size_t>(rows) * kLayers * kExpertsPerRow * sizeof(kern::MoeRoute));
+    ++w_n, w_rows += static_cast<uint64_t>(rows), w_ms += (launch_us + wait_us) / 1e3;
+    if (rows <= kRows) ++by_rows_n[rows], by_rows_ms[rows] += (launch_us + wait_us) / 1e3;
+    const kern::MoeRoute* e = route_host;
+#if FP4_FLASH_NEXT
+    if (x_log && rows <= kRows) {
+        constexpr size_t all = static_cast<size_t>(kLayers) * kern::kMoeExperts;
+        x_missed.resize(all), x_read.resize(all);
+        RoundKind& k = kinds[bucket_index(rows)];
+        ++x_round, ++k.rounds, k.rows += static_cast<uint64_t>(rows), k.ms += (launch_us + wait_us) / 1e3;
+        for (size_t i = 0; i < std::min(in.size(), out.size()); ++i) k.kept += static_cast<uint64_t>(out[i].keep);
+        if (cpu_pool) {
+            const kern::CpuPool::Stats n = cpu_pool->stats();
+            k.cpu.requests += n.requests - cpu_round.requests, k.cpu.experts += n.experts - cpu_round.experts, k.cpu.rows += n.rows - cpu_round.rows, k.cpu.ms += n.ms - cpu_round.ms;
+        }
+        for (int r = 0; r < rows; ++r)
+            for (int l = 0; l < kLayers; ++l)
+                for (int j = 0; j < kExpertsPerRow; ++j) {
+                    const int x = e[(r * kLayers + l) * kExpertsPerRow + j];
+                    const size_t at = static_cast<size_t>(l) * kern::kMoeExperts + static_cast<size_t>(x);
+                    if (x >= kern::kMoeExperts || mover->place(static_cast<int>(at)).card || x_missed[at] == x_round) continue;
+                    ++k.missing, k.again += x_missed[at] > x_round0, k.read += x_read[at] == x_text_no;
+                    x_missed[at] = x_round;
+                }
+    }
+#endif
+    for (int r = 0; r < rows; ++r)
+        for (int l = 0; l < kLayers; ++l)
+            for (int k = 0; k < kExpertsPerRow; ++k, ++e)
+                if (*e < kern::kMoeExperts) mover->used(l, *e);
+    if (mtp && ctl->ds_n > 0) {
+        const int cap = std::min(ctl->ds_n == 1 ? 1 : draft_cap(), ws), nd = ctl->ds_n;
+        for (int j = 0; j < mtp_steps(nd); ++j) {
+            const kern::MoeRoute* m = mroute_host + static_cast<size_t>(j) * kMtpMaxSlots * kExpertsPerRow;
+            if (x_trace) experts_trace(4, nd, m, static_cast<size_t>(nd) * kExpertsPerRow * sizeof(kern::MoeRoute));
+            for (int k = 0; k < std::min(nd, cap) * kExpertsPerRow; ++k)
+                if (m[k] < kern::kMoeExperts) mover->used(kLayers, m[k]);
+        }
+    }
+#if FP4_FLASH_NEXT
+    if (mover->due(rows) || (x_hurry > 0 && mover->under_way().empty())) text_ahead();
+#endif
+    // The window is over (its done word was seen), so no kernel reads the spare blocks, not even through old addresses.
+    auto moves = mover->begin(rows);
+    if (x_hurry > 0) {   // just after a read, whose text may want other experts: a round of moves as soon as the last has landed
+        --x_hurry;
+        if (moves.empty()) moves = mover->more();
+    }
+#if FP4_FLASH_NEXT
+    if (x_log && rows <= kRows) kinds[bucket_index(rows)].pairs += moves.size() / 2;
+#endif
+    FP4_TRY(experts_copy(moves));
+    if (++x_windows >= 4096) experts_save();
+    return {};
+}
+
+// Starts the copies of a round of moves; experts_settle() ends it.
+Result<void> Core::Impl::experts_copy(std::span<const ExpertMover::Move> moves) {
+    if (moves.empty()) return {};
+    for (const ExpertMover::Move& m : moves)
+        FP4_CUDA(cudaMemcpyAsync(expert_at(m.to, true), expert_at(m.from, true), kExpertBytes,
+                                 m.to.card ? cudaMemcpyHostToDevice : cudaMemcpyDeviceToHost, (m.to.card ? x_in : x_out).get()));
+    FP4_CUDA(cudaEventRecord(x_in_done, x_in.get()));
+    FP4_CUDA(cudaEventRecord(x_out_done, x_out.get()));
+    return {};
+}
+
+// A chunk stands for hundreds of windows, each of which would have moved its pairs. One round here, beside whatever runs next, and
+// before it up to `wait_rounds` that are waited for (96 pairs take ~45 ms): at the end of a read, for the text that follows.
+Result<void> Core::Impl::experts_count_chunk(int rows, int wait_rounds) {
+    if (!mover) return {};
+    experts_log();
+    // The chunk is over, so no kernel reads any block, and the copy of the address table queued before it has run
+    auto land = [&]() -> Result<void> {
+        if (mover->under_way().empty()) return {};
+        FP4_TRY(x_in.sync());
+        FP4_TRY(x_out.sync());
+        FP4_TRY(experts_settle());
+        return stream.sync();   // the table is on the card before its host copy changes again
+    };
+    if (x_trace) experts_trace(wait_rounds > 0 ? 3 : 2, rows, xcount_host, static_cast<size_t>(x_layers) * kern::kMoeExperts * 4);
+#if FP4_FLASH_NEXT
+    if (x_log) {
+        x_read.resize(static_cast<size_t>(kLayers) * kern::kMoeExperts);
+        for (size_t i = 0; i < x_read.size(); ++i)
+            if (xcount_host[i] > 0) x_read[i] = x_text_no;
+    }
+#endif
+    mover->ahead_start();   // a new text: nothing is copied yet
+    mover->used_chunk({xcount_host, static_cast<size_t>(x_layers) * kern::kMoeExperts}, rows, 32);   // as windows of 32 rows would
+    for (int k = 0; k <= wait_rounds; ++k) {
+        FP4_TRY(land());
+        const auto moves = mover->more();
+        if (moves.empty()) break;
+        FP4_TRY(experts_copy(moves));
+    }
+    if ((x_windows += std::max(1, rows / 32)) >= 4096) experts_save();
+    w_miss0 = mover->misses(), w_moved0 = mover->moved();   // the chunk's own do not count for the windows after it
+    return {};
+}
+
+// One whole prompt chunk through the per-layer graphs of bucket b. Everything is queued at once: the copies of layer l wait for the
+// kernels of the layers whose blocks they write over, the kernels of layer l for its copies. `next`: rows of the read's chunk after
+// this one (0: none, or not read this way).
+Result<void> Core::Impl::run_layers(int b, int rows, int next) {
+    const size_t E = kern::kMoeExperts, n = static_cast<size_t>(kLayers) * E;
+    const auto t_begin = Clock::now();
+    double first = 0;
+    // No kernel runs, and until this function returns no moves are begun or committed: every block stays what it is
+    std::memcpy(xstage_host, xwhere_host, n * 8);
+    std::fill(staged_now.begin(), staged_now.end(), uint8_t{0});
+    stage_ring.start();
+    struct Copy {
+        int expert;
+        StageRing::Taken to;
+    };
+    std::vector<Copy> copies[kLayers];
+    std::vector<int> want;
+    const int last = dead_tail && hess.empty() ? kLayers - 1 : kLayers;   // the dead end's experts are not used (record_chunk)
+    // Already in the ring, copied beside the chunk before. What the counts since then add for these layers takes the ring's other
+    // blocks only: a block of layer 1 must not be written over for layer 0
+    int room = stage_blocks;
+    if (!pre_staged.empty()) {
+        for (const Pre& p : pre_staged) {
+            const size_t i = static_cast<size_t>(p.expert);
+            stage_ring.keep(p.block, static_cast<int>(i / E));
+            if (mover->place(p.expert).card) continue;   // moved there since
+            xstage_host[i] = reinterpret_cast<uint64_t>(stage_x + static_cast<size_t>(p.block) * kExpertBytes);
+            staged_now[i] = 1;
+        }
+        room -= static_cast<int>(pre_staged.size());
+        pre_staged.clear();
+        FP4_CUDA(cudaStreamWaitEvent(stream.get(), ev_pre, 0));
+    }
+    for (int l = 0; l < last; ++l) {
+        mover->likely(l, rows, kExpertsPerRow, x_before, stage_least, stage_blocks, &want);
+        if (l < kPreLayers) {
+            std::erase_if(want, [&](int e) { return staged_now[static_cast<size_t>(l) * E + static_cast<size_t>(e)] != 0; });
+            if (static_cast<int>(want.size()) > room) want.resize(static_cast<size_t>(room));   // the likeliest come first
+            room -= static_cast<int>(want.size());
+        }
+        for (const int e : want) {
+            const size_t i = static_cast<size_t>(l) * E + static_cast<size_t>(e);
+            const StageRing::Taken t = stage_ring.take(l);
+            copies[l].push_back({static_cast<int>(i), t});
+            xstage_host[i] = reinterpret_cast<uint64_t>(stage_x + static_cast<size_t>(t.block) * kExpertBytes);
+            staged_now[i] = 1;
+        }
+        staged_n += want.size();
+    }
+    FP4_CUDA(cudaMemcpyAsync(xstage, xstage_host, n * 8, cudaMemcpyHostToDevice, stream.get()));
+    for (int l = 0; l < kLayers; ++l) {
+        int waited = -1;
+        for (const Copy& c : copies[l]) {
+            if (c.to.after > waited) {
+                waited = c.to.after;
+                FP4_CUDA(cudaStreamWaitEvent(x_in.get(), ev_layer[static_cast<size_t>(waited)], 0));
+            }
+            FP4_CUDA(cudaMemcpyAsync(stage_x + static_cast<size_t>(c.to.block) * kExpertBytes, expert_at(mover->place(c.expert), true),
+                                     kExpertBytes, cudaMemcpyHostToDevice, x_in.get()));
+        }
+        if (!copies[l].empty()) {
+            FP4_CUDA(cudaEventRecord(ev_staged[static_cast<size_t>(l)], x_in.get()));
+            FP4_CUDA(cudaStreamWaitEvent(stream.get(), ev_staged[static_cast<size_t>(l)], 0));
+        }
+        if (st_times.on) {   // the same kernels one by one, layer after layer (the wait for the copies lies before the first stage)
+            rec_stage = true;
+            auto ran = stage_chunk(b, rows, l, l + 1, false);
+            rec_stage = false;
+            FP4_TRY(ran);
+        } else {
+            FP4_TRY(g_layer[b][static_cast<size_t>(l)].launch(stream.get()));
+        }
+        FP4_CUDA(cudaEventRecord(ev_layer[static_cast<size_t>(l)], stream.get()));
+    }
+    if (next >= kStageRows && x_pre) {
+        // Three quarters of the ring at most, so that the next chunk has blocks of its own for these layers
+        int most = stage_blocks * 3 / 4, waited = -1;
+        for (int l = 0; l < std::min(kPreLayers, last) && most > 0; ++l) {
+            mover->likely(l, next, kExpertsPerRow, x_before, stage_least, most, &want);
+            most -= static_cast<int>(want.size());
+            for (const int e : want) {
+                const int i = l * static_cast<int>(E) + e;
+                const StageRing::Taken t = stage_ring.take(kLayers);   // of no layer of this chunk
+                if (t.after > waited) {
+                    waited = t.after;
+                    FP4_CUDA(cudaStreamWaitEvent(x_in.get(), ev_layer[static_cast<size_t>(waited)], 0));
+                }
+                FP4_CUDA(cudaMemcpyAsync(stage_x + static_cast<size_t>(t.block) * kExpertBytes, expert_at(mover->place(i), true), kExpertBytes,
+                                         cudaMemcpyHostToDevice, x_in.get()));
+                pre_staged.push_back({i, t.block});
+            }
+        }
+        staged_n += pre_staged.size();
+        if (!pre_staged.empty()) FP4_CUDA(cudaEventRecord(ev_pre, x_in.get()));
+    }
+    // Every graph sets the done word, so the end is the last layer's event
+    const auto t0 = Clock::now();
+    x_queue_ms = std::chrono::duration<double, std::milli>(t0 - t_begin).count(), x_first_ms = 0;
+    for (;;) {
+        if (x_log && first == 0 && cudaEventQuery(ev_layer[0]) == cudaSuccess) first = x_first_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+        const cudaError_t got = cudaEventQuery(ev_layer[kLayers - 1]);
+        if (got == cudaSuccess) break;
+        if (got != cudaErrorNotReady) return gpu::check(got, "a prompt chunk");
+        if (std::chrono::duration<double, std::milli>(Clock::now() - t0).count() > kChunkTimeoutMs) return fail("a prompt chunk of {} rows did not end", rows);
+        std::this_thread::sleep_for(std::chrono::microseconds(50));
+    }
+    std::atomic_thread_fence(std::memory_order_acquire);   // the counts, read next
+    for (int l = 0; l < last; ++l)
+        for (size_t i = static_cast<size_t>(l) * E; i < (static_cast<size_t>(l) + 1) * E; ++i) {
+            if (staged_now[i]) staged_used += xcount_host[i] > 0;
+            else if (!mover->place(static_cast<int>(i)).card) unstaged_reads += static_cast<uint64_t>((xcount_host[i] + 31) / 32);
+        }
+    if (x_log) {
+        // what the chunk waited for, and how many of its rows chose each expert that lives in RAM
+        double wait = 0, all = 0;
+        for (int l = 1; l < last; ++l) {
+            float ms = 0;
+            if (copies[l].empty()) continue;
+            FP4_CUDA(cudaEventElapsedTime(&ms, ev_layer[static_cast<size_t>(l) - 1], ev_staged[static_cast<size_t>(l)]));
+            wait += std::max(0.f, ms);
+        }
+        float ms = 0;
+        FP4_CUDA(cudaEventElapsedTime(&ms, ev_layer[0], ev_layer[kLayers - 1]));
+        all = ms;
+        constexpr int kTo[] = {0, 2, 4, 8, 16, 32, 64, 128, 1 << 30};
+        int copied[std::size(kTo)] = {}, not_copied[std::size(kTo)] = {};
+        for (size_t i = 0; i < static_cast<size_t>(last) * E; ++i) {
+            if (mover->place(static_cast<int>(i)).card) continue;
+            size_t k = 0;
+            while (static_cast<int64_t>(xcount_host[i]) > kTo[k]) ++k;
+            ++(staged_now[i] ? copied : not_copied)[k];
+        }
+        std::string s = std::format("chunk: {} rows, layers 2 to {} in {:.0f} ms, {:.0f} of them waiting for copies; experts in RAM by the rows that chose them (0, to 2, 4, 8, 16, 32, 64, 128, more): copied", rows, kLayers, all, wait);
+        for (int c : copied) s += std::format(" {}", c);
+        s += ", not copied";
+        for (int c : not_copied) s += std::format(" {}", c);
+        std::fprintf(stderr, "%s\n", s.c_str());
+    }
+    return {};
+}
+
+// The counts of all runs together; old ones fade by halving beyond a million tokens.
+void Core::Impl::experts_save() {
+    x_windows = 0;
+    if (!mover || x_file.empty() || mover->hits() + mover->misses() == 0) return;
+    std::vector<uint64_t> c(mover->counts().begin(), mover->counts().end());
+    uint64_t sum = 0;
+    for (size_t i = 0; i < c.size(); ++i) sum += c[i] += i < x_before.size() ? x_before[i] : 0;
+    if (sum / (static_cast<uint64_t>(kLayers) * kExpertsPerRow) > 1000000)
+        for (uint64_t& x : c) x /= 2;
+    if (auto r = save_expert_counts(x_file, x_layers, kern::kMoeExperts, c); !r) {
+        std::fprintf(stderr, "%s: the next start does not know this run's experts\n", r.error().message.c_str());
+        x_file.clear();   // said once
+    }
+}
+#endif
 
 Result<void> Core::Impl::init() {
     const auto t0 = Clock::now();
@@ -1033,9 +2059,17 @@ Result<void> Core::Impl::init() {
     auto dw = gpu::DoneWord::create(*arena);
     if (!dw) return std::unexpected(dw.error());
     done = *dw;
+#if FP4_FLASH_NEXT
+    if (mover) FP4_TRY(experts_open());
+    if (mtp) FP4_TRY(mtp_experts());
+    std::fprintf(stderr, "%s\n", xplan.why.c_str());
+#endif
     FP4_TRY(describe_layers());
     FP4_TRY(relayout());
     FP4_TRY(convert_stage2());
+#if FP4_FLASH_NEXT
+    if (mtp && mhead4) FP4_CUDA(kern::nvfp4_copy(static_cast<const uint16_t*>(lm_head), kVocab, kH, mhead4, stream.get(), &mtp_lm));
+#endif
     if (drafter) FP4_CUDA(kern::draft_rings_clear(rings, -1, stream.get()));
     auto pl = arena->verify();
     if (!pl) return std::unexpected(pl.error());
@@ -1045,6 +2079,11 @@ Result<void> Core::Impl::init() {
     saved.resize(static_cast<size_t>(opt.slots));
     page_ref.assign(static_cast<size_t>(kv_pages), 0);
     for (int i = kv_pages - 1; i >= 0; --i) free_pages.push_back(i);
+    next_id.assign(static_cast<size_t>(opt.slots), -1);
+    for (int s = 0; mtp && s < opt.slots; ++s) {
+        mtp_page.push_back(alloc_page());
+        if (mtp_page.back() < 0) return fail("the KV pool is too small for {} slots", opt.slots);
+    }
     for (int s = 0; s < opt.slots; ++s) FP4_TRY(do_reset(s));
     FP4_TRY(hess_init());   // before the chunk graphs, which record its accumulations
     if (const char* e = std::getenv("NIBBLER_DUMP_QSA"); e && *e && chunk_cap) {   // before the chunk graphs too
@@ -1054,6 +2093,9 @@ Result<void> Core::Impl::init() {
             FP4_CUDA(cudaMalloc(reinterpret_cast<void**>(&qd), static_cast<size_t>(qdump_rows) * 512 * 4));
             FP4_CUDA(cudaMemset(qd, 0, static_cast<size_t>(qdump_rows) * 512 * 4));
         }
+#if FP4_SM80
+        FP4_CUDA(cudaDeviceSynchronize());
+#endif
         std::fprintf(stderr, "NIBBLER_DUMP_QSA: index queries of every 64th position, layers 0, 4, 8, dump to %s\n", e);
     }
 
@@ -1068,6 +2110,8 @@ Result<void> Core::Impl::init() {
         FP4_CUDA(cudaEventCreateWithFlags(&ple_ev.join, cudaEventDisableTiming));
     }
 
+    FP4_TRY(tune_products());   // before the graphs, which keep the launch shapes
+
     // graphs (design F3): one per bucket and form, built and uploaded once
     const auto tg = Clock::now();
     size_t nodes_body = 0, nodes_full = 0, nodes_draft = 0, nodes_chunk = 0;
@@ -1079,7 +2123,7 @@ Result<void> Core::Impl::init() {
         if (!gb) return fail_with(std::format("capturing the {}-row prompt round", kBuckets[b]), gb.error());
         g_body[b] = std::move(*gb);
         nodes_full += g_full[b].nodes(), nodes_body += g_body[b].nodes();
-        if (drafter) {
+        if (drafter || mtp) {
             auto gd = gpu::Graph::capture(stream.get(), [&] { return record(kBuckets[b], true, false, kAll, 1); });
             if (!gd) return fail_with(std::format("capturing the {}-row round with the drafter", kBuckets[b]), gd.error());
             g_draft[b] = std::move(*gd);
@@ -1107,10 +2151,24 @@ Result<void> Core::Impl::init() {
         }
     }
     for (int b = 0; b < chunk_graphs; ++b) {
-        auto g = gpu::Graph::capture(stream.get(), [&] { return record_chunk(kChunkBuckets[b]); });
-        if (!g) return fail_with(std::format("capturing the {}-row prompt chunk", kChunkBuckets[b]), g.error());
-        g_chunk[b] = std::move(*g);
-        nodes_chunk += g_chunk[b].nodes();
+        bool layers = false;
+#if FP4_FLASH_NEXT
+        layers = staged_bucket(b);
+        for (int l = 0; layers && l < kLayers; ++l) {   // instead of the whole chunk's graph (run_layers)
+            rec_stage = true;
+            auto gl = gpu::Graph::capture(stream.get(), [&] { return record_chunk(kChunkBuckets[b], l, l + 1); });
+            rec_stage = false;
+            if (!gl) return fail_with(std::format("capturing layer {} of the {}-row prompt chunk", l, kChunkBuckets[b]), gl.error());
+            g_layer[b][static_cast<size_t>(l)] = std::move(*gl);
+            nodes_chunk += g_layer[b][static_cast<size_t>(l)].nodes();
+        }
+#endif
+        if (!layers) {
+            auto g = gpu::Graph::capture(stream.get(), [&] { return record_chunk(kChunkBuckets[b]); });
+            if (!g) return fail_with(std::format("capturing the {}-row prompt chunk", kChunkBuckets[b]), g.error());
+            g_chunk[b] = std::move(*g);
+            nodes_chunk += g_chunk[b].nodes();
+        }
         if (opt.score) {   // the same chunk with the head on every row (design A7)
             auto gs = gpu::Graph::capture(stream.get(), [&] { return record_chunk(kChunkBuckets[b], 0, kLayers, true); });
             if (!gs) return fail_with("capturing a score chunk", gs.error());
@@ -1252,7 +2310,11 @@ Result<void> Core::Impl::init() {
                                 "{:.2f} free\n",
                                 pool.why, sys.ram_total / kGiB, sys.ram_free / kGiB)
                   : std::format("memory plan: {}; the machine: NOT unified memory (the GPU's memory is apart from this "
+#if FP4_SM80
+                                "system's RAM): GPU memory {:.2f} GiB ({:.2f} used) as CUDA reports it, RAM "
+#else
                                 "system's RAM, as under WSL): GPU memory {:.2f} GiB ({:.2f} used) as CUDA reports it, RAM "
+#endif
                                 "{:.2f} GiB ({:.2f} free)\n",
                                 pool.why, sys.share / kGiB, sys.share_used / kGiB, sys.ram_total / kGiB, sys.ram_free / kGiB);
 #endif
@@ -1266,6 +2328,9 @@ Result<void> Core::Impl::init() {
                                             "NIBBLER_SCRATCH_SHARE=0: apart)\n",
                                             share_bytes / 1048576.0, chunk_cap, share_saved / 1048576.0)
                               : std::format("prompt scratch: separate buffers ({})\n", share_note);
+#if FP4_FLASH_NEXT
+    report += std::format("MTP drafts: {}\n", mtp_note.empty() ? "off" : mtp_note);
+#endif
     report += "placement:\n" + pl->report;
     report += "budget:\n" + arena->budget();
     return {};
@@ -1274,7 +2339,7 @@ Result<void> Core::Impl::init() {
 // One snapshot entry (A17): [GDN states | TAIL | PLE ring | DFlash ring kv | tags], 4 KiB aligned pieces.
 void Core::Impl::snap_layout() {
     auto al = [](size_t b) { return (b + 4095) & ~size_t{4095}; };
-    size_t o = al(static_cast<size_t>(30) * gdn::kStateBytes);
+    size_t o = al(static_cast<size_t>(kGdnLayers) * gdn::kStateBytes);
     snap_off_tail = o;
     o += al(qsa::kTailFloats * 4);
     snap_off_ple = o;
@@ -1296,17 +2361,22 @@ namespace {
 //            0 also the image rows' copy, queued on the stream ahead of the graph (emb_x)
 //   kPhProd  the attention in-products: write cproj, read cx16 / cq8 or the MoE scratch's xh (NVFP4 q / k)
 //   kPhCore  gdn::chunk and out_proj, or qsa::prompt (qn, iq, sel; the dead end's prep) and o_proj: read cproj
+//   kPhScan  gdn::chunk alone: also its raw outputs o (GA100, the scan in parts), dead before out_proj
 //   kPhMlp   the MLP hc read and the MoE block (score chunks: the expert copy of idx)
 //   kPhPle   layer 0's PLE: key product into cproj (cple_K), value product (cple_V), mix
+//   kPhMlpRead   the MLP hc read alone, before the MoE block writes its tail: Flash-Next's hc workspace (102 KB per row) lies
+//            there; Qwen4's (hc_cwork) stays apart
 // Nothing in the region lives across a layer's end, so the part graphs (cut at layer ends) carry nothing in it (cR,
 // cY, cWv, crwin, which do, stay apart), and nothing in it is read across chunks. The MoE scratch's plan words
 // (logits .. qdone: cnt must stay zero between calls) live in every phase and are never shared. cple_e stays apart:
 // the PLE gather branch writes it beside the whole of layer 0. Windows never touch any of these buffers.
-enum : unsigned { kPhRead = 1, kPhProd = 2, kPhCore = 4, kPhMlp = 8, kPhPle = 16, kPhAll = 31 };
+enum : unsigned { kPhRead = 1, kPhProd = 2, kPhCore = 4, kPhMlp = 8, kPhPle = 16, kPhMlpRead = 32, kPhScan = 64, kPhAll = 127 };
 
 struct SharePlan {
     size_t bytes = 0, separate = 0;   // the region, and the same buffers allocated apart
     size_t moe = 0, proj = 0, x = 0, emb = 0, qn = 0, iq = 0, sel = 0, ple_v = 0;   // byte offsets in the region
+    size_t hcw = 0, hcw_bytes = 0;    // the hc workspace (0 bytes: not in the region)
+    size_t gdn_o = 0;                 // the scan's o rows (gdn::Layer::o_rows)
     std::string error;                // not empty: no valid plan (the separate buffers then)
 };
 
@@ -1337,7 +2407,11 @@ SharePlan share_plan(int cap, int yfmt) {
     const size_t b_proj = align256(C * kGdnProj * 4), b_x = align256(C * kH * 4), b_emb = align256(C * kH * 2);
     const size_t b_qn = align256(qsa::scratch_qn(cap) * 4), b_iq = align256(qsa::scratch_iq(cap) * 4);
     const size_t b_sel = align256(C * qsa::kBudget * 4), b_v = align256(C * kH * 4), b_q = b_qn + b_iq + b_sel;
-    p.separate = b_proj + b_x + b_emb + b_qn + b_iq + b_sel + b_v + mb;
+#if FP4_FLASH_NEXT
+    p.hcw_bytes = align256(hc::chunk_workspace_bytes(cap));
+#endif
+    const size_t b_o = FP4_SM80 ? align256(C * gdn::kValue * 4) : 0;
+    p.separate = b_proj + b_x + b_emb + b_qn + b_iq + b_sel + b_v + mb + p.hcw_bytes + b_o;
     // cproj over the MoE tail (spair .. xq: the routed h and y, hs, xq); cX and emb_x at its start (dead before the
     // products write it); cple_V over xb, xh (dead between layer 0's MoE and layer 1's attention read); qn, iq, sel
     // behind cproj in the tail if it has room (y as f32), else ending where xh ends and reaching back before xb
@@ -1350,9 +2424,11 @@ SharePlan share_plan(int cap, int yfmt) {
     }
     p.iq = p.qn + b_qn, p.sel = p.iq + b_iq;
     p.proj = p.moe + o_tail;
-    p.x = p.proj, p.emb = p.x + b_x;
+    p.hcw = p.proj;
+    p.x = p.proj + p.hcw_bytes, p.emb = p.x + b_x;   // the read that uses the workspace writes cX and reads emb_x
     p.ple_v = p.moe;
-    p.bytes = std::max({p.moe + mb, p.proj + b_proj, p.emb + b_emb, p.sel + b_sel, p.ple_v + b_v});
+    p.gdn_o = p.proj + b_proj;   // Flash-Next: where the hc workspace reaches past cproj
+    p.bytes = std::max({p.moe + mb, p.proj + b_proj, p.emb + b_emb, p.sel + b_sel, p.ple_v + b_v, p.gdn_o + b_o});
     // the check: no two pieces that live in one phase share a byte
     struct Piece {
         const char* name;
@@ -1360,17 +2436,19 @@ SharePlan share_plan(int cap, int yfmt) {
         unsigned ph;
     };
     const Piece pc[] = {
-        {"MoE xb", p.moe, o_xh, kPhMlp},
-        {"MoE xh", p.moe + o_xh, o_plan - o_xh, kPhRead | kPhProd | kPhMlp},
+        {"MoE xb", p.moe, o_xh, kPhMlp | kPhMlpRead},
+        {"MoE xh", p.moe + o_xh, o_plan - o_xh, kPhRead | kPhProd | kPhMlp | kPhMlpRead},
         {"MoE plan words", p.moe + o_plan, o_tail - o_plan, kPhAll},
         {"MoE tail", p.moe + o_tail, mb - o_tail, kPhMlp},
-        {"cproj", p.proj, b_proj, kPhProd | kPhCore | kPhPle},
+        {"cproj", p.proj, b_proj, kPhProd | kPhCore | kPhPle | kPhScan},
+        {"GDN o", p.gdn_o, b_o, kPhScan},
         {"cX", p.x, b_x, kPhRead},
         {"emb_x", p.emb, b_emb, kPhRead},
         {"qn", p.qn, b_qn, kPhCore},
         {"iq", p.iq, b_iq, kPhCore},
         {"sel", p.sel, b_sel, kPhCore},
         {"cple_V", p.ple_v, b_v, kPhPle},
+        {"hc workspace", p.hcw, p.hcw_bytes, kPhRead | kPhMlpRead},
     };
     for (size_t i = 0; i < std::size(pc); ++i) {
         if (pc[i].off % 256 || pc[i].off + pc[i].bytes > p.bytes) {
@@ -1378,7 +2456,7 @@ SharePlan share_plan(int cap, int yfmt) {
             return p;
         }
         for (size_t j = i + 1; j < std::size(pc); ++j)
-            if ((pc[i].ph & pc[j].ph) && pc[i].off < pc[j].off + pc[j].bytes && pc[j].off < pc[i].off + pc[i].bytes) {
+            if (pc[i].bytes && pc[j].bytes && (pc[i].ph & pc[j].ph) && pc[i].off < pc[j].off + pc[j].bytes && pc[j].off < pc[i].off + pc[i].bytes) {
                 p.error = std::format("{} and {} overlap in a phase where both live", pc[i].name, pc[j].name);
                 return p;
             }
@@ -1424,7 +2502,7 @@ Result<void> Core::Impl::layout(bool dry, size_t* total) {
     Wv = f(N * 4, "engine: row buffers");
     proj = f(N * kGdnProj, "engine: row buffers");
     qs = f(N * 2048, "engine: row buffers");
-    stage = f(2 * 30 * N * gdn::kRowFloats, "engine: GDN staging");   // two buffers per layer (lazy commit)
+    stage = f(2 * kGdnLayers * N * gdn::kRowFloats, "engine: GDN staging");   // two buffers per layer (lazy commit)
     r = f(N * gdn::kValue, "engine: row buffers");
     q = f(N * qsa::kQg, "engine: row buffers");
     k = f(N * qsa::kKv, "engine: row buffers");
@@ -1437,9 +2515,13 @@ Result<void> Core::Impl::layout(bool dry, size_t* total) {
     hist = static_cast<uint32_t*>(take(qsa::scratch_hist(rows_max) * 4, "engine: row buffers"));
     part_o = f(qsa::scratch_part_o(rows_max), "engine: row buffers");
     part_ml = f(qsa::scratch_part_ml(rows_max), "engine: row buffers");
-    rwin = f(qsa::kLayers * qsa::scratch_rwin(rows_max), "engine: row buffers");
+    rwin = f(qsa::kPoolLayers * qsa::scratch_rwin(rows_max), "engine: row buffers");
     u = f(N * qsa::kOut, "engine: row buffers");
     moe_base = take(kern::moe_scratch_bytes(), "engine: scratch");
+#if FP4_FLASH_NEXT
+    if (dry || xplan.in_ram > 0) xwhere = static_cast<uint64_t*>(take(sizeof(uint64_t) * static_cast<size_t>(x_layers) * kern::kMoeExperts, "engine: scratch"));
+    if (cpu_threads) mail_state = static_cast<kern::MoeMailState*>(take(sizeof(kern::MoeMailState), "engine: scratch"));
+#endif
     ple_e = static_cast<uint16_t*>(take(N * kH * 2, "engine: row buffers"));
     X16 = static_cast<uint16_t*>(take(N * kH * 2, "engine: row buffers"));
     if (w4) X16h = static_cast<uint16_t*>(take(N * kH * 2, "engine: row buffers"));
@@ -1470,7 +2552,8 @@ Result<void> Core::Impl::layout(bool dry, size_t* total) {
             cut_taps = f(N * kH, "test: cut taps");
         }
     if (drafter) {
-        dtaps = f(N * kTapLd, "drafter: taps");
+        const size_t tap_floats = FP4_FLASH_NEXT && !std::getenv("NIBBLER_DRAFT16") ? kTapLd / 2 : kTapLd;   // f16 rows need half
+        dtaps = f(N * tap_floats, "drafter: taps");
         draft_scratch = take(kern::draft_scratch_bytes(kDraftTier[draft_tiers - 1]), "drafter: scratch");
         draft_screen = take(kern::draft_screen_bytes(draft_vocab_env()), "drafter: head screen");
         rings.kv = static_cast<uint16_t*>(take(static_cast<size_t>(S) * kern::kDraftRingKvBytes, "slots: drafter rings"));
@@ -1479,8 +2562,29 @@ Result<void> Core::Impl::layout(bool dry, size_t* total) {
         ring_end = static_cast<int32_t*>(take(static_cast<size_t>(S) * 4, "drafter: ring ends"));
         dslot = static_cast<int32_t*>(take(kWS * 16, "drafter: block slots"));
         qtab = static_cast<kern::DraftQ*>(take(static_cast<size_t>(S) * sizeof(kern::DraftQ), "drafter: sampled drafts"));
-        if (chunk_cap) taps_ring = f(static_cast<size_t>(kRingTapRows) * kTapLd, "drafter: prompt taps");
+        if (chunk_cap) taps_ring = f(static_cast<size_t>(kRingTapRows) * tap_floats, "drafter: prompt taps");
     }
+#if FP4_FLASH_NEXT
+    if (mtp) {
+        const size_t D = static_cast<size_t>(draft_cap());
+        mt = static_cast<MtpTables*>(take(sizeof(MtpTables), "drafter: MTP"));
+        mR = f(N * kW, "drafter: MTP"), mE = f(N * kH, "drafter: MTP");
+        mxh = static_cast<uint16_t*>(take(4 * N * kH * 2, "drafter: MTP")), mxe = static_cast<uint16_t*>(take(N * kH * 2, "drafter: MTP"));
+        mRb = f(D * kW, "drafter: MTP"), mXb = f(D * kH, "drafter: MTP"), mYb = f(D * kH, "drafter: MTP"), mWb = f(D * 4, "drafter: MTP");
+        mlogits = f(D * kVocab, "drafter: MTP");
+        mhead = static_cast<HeadHost*>(take(sizeof(HeadHost), "drafter: MTP"));
+        if (head4) mhead4 = take(kern::nvfp4_bytes(kVocab, kH), "drafter: MTP");
+        mtail = f(static_cast<size_t>(S) * qsa::kTailFloats, "drafter: MTP");
+        ms2 = f(2 * kern::kMoeExperts, "drafter: MTP");
+        mtp_sh = static_cast<uint16_t*>(take(4ull * kern::kMoeInner * kH, "drafter: MTP"));
+        ring_end = static_cast<int32_t*>(take(static_cast<size_t>(S) * 4, "drafter: MTP"));   // the accept's: the token after the kept rows
+        dslot = static_cast<int32_t*>(take(kWS * 16, "drafter: MTP"));
+    }
+    if (stage_blocks > 0 && chunk_cap >= kStageRows && (dry || xplan.in_ram > 0)) {
+        stage_x = static_cast<uint8_t*>(take(static_cast<size_t>(stage_blocks) * kExpertBytes, "prompt: experts copied ahead"));
+        xstage = static_cast<uint64_t*>(take(sizeof(uint64_t) * kLayers * kern::kMoeExperts, "engine: scratch"));
+    }
+#endif
     if (chunk_cap) {   // prompt chunks (A16)
         const size_t C = static_cast<size_t>(chunk_cap);
         // shared prompt scratch (share_plan): cX, cproj, cqn, ciq, csel, cple_V, emb_x and the MoE scratch in one
@@ -1494,6 +2598,7 @@ Result<void> Core::Impl::layout(bool dry, size_t* total) {
         if (!share) cX = f(C * kH, "prompt: rows");
         cY = f(C * kH, "prompt: rows");
         cWv = f(C * 4, "prompt: rows");
+        if (!share && FP4_SM80) cgdn_o = f(C * gdn::kValue, "prompt: products");
         if (!share) cproj = f(C * kGdnProj, "prompt: products");   // GDN [a|b|qkv|z]; QSA q|k|v|ik; PLE K
         // bf16 rows of the products' inputs: hc's mixed rows, and GDN r / QSA u straight from gdn::chunk and
         // qsa::prompt (Layer::out16: rounded once in their epilogues, no f32 rows, no prod_round_rows pass)
@@ -1503,13 +2608,13 @@ Result<void> Core::Impl::layout(bool dry, size_t* total) {
             cq8 = static_cast<int8_t*>(take(C * std::max(gdn::kValue, qsa::kOut), "prompt: products"));
             cqs = f(a8g ? C * std::max(gdn::kValue, qsa::kOut) / 32 : 2 * C, "prompt: products");
         }
-        cgate = static_cast<unsigned*>(take(30 * 64 * 4, "prompt: control copy"));
+        cgate = static_cast<unsigned*>(take(kGdnLayers * 64 * 4, "prompt: control copy"));
         if (!share) {
             cqn = f(qsa::scratch_qn(chunk_cap), "prompt: attention");
             ciq = f(qsa::scratch_iq(chunk_cap), "prompt: attention");
             csel = static_cast<int32_t*>(take(C * qsa::kBudget * 4, "prompt: attention"));
         }
-        crwin = f(qsa::kLayers * qsa::scratch_rwin(chunk_cap), "prompt: attention");
+        crwin = f(qsa::kPoolLayers * qsa::scratch_rwin(chunk_cap), "prompt: attention");
         cscores = f(static_cast<size_t>(ctile) * ld_scores, "prompt: attention");
         chist = static_cast<uint32_t*>(take(qsa::scratch_hist(ctile) * 4, "prompt: attention"));
         if (qsa::bound_form() == 3) ckg16 = static_cast<uint8_t*>(take(qsa::scratch_kg16(ld_scores), "prompt: attention"));
@@ -1520,10 +2625,11 @@ Result<void> Core::Impl::layout(bool dry, size_t* total) {
             cple_ring = f(static_cast<size_t>(cple_ring_rows) * kW, "prompt: PLE");
         }
         if (!share) emb_x = static_cast<uint16_t*>(take(C * kH * 2, "prompt: image rows"));
-        hc_cwork = take(hc::chunk_workspace_bytes(chunk_cap), "prompt: scratch");
+        if (!share || !sp.hcw_bytes) hc_cwork = take(hc::chunk_workspace_bytes(chunk_cap), "prompt: scratch");
         if (share) {
             uint8_t* sb = static_cast<uint8_t*>(take(sp.bytes, "prompt: shared scratch"));
             auto at = [&](size_t o) -> void* { return sb ? sb + o : nullptr; };
+            share_base = sb;
             moe_pbase = at(sp.moe);
             cproj = static_cast<float*>(at(sp.proj));
             cX = static_cast<float*>(at(sp.x));
@@ -1532,6 +2638,8 @@ Result<void> Core::Impl::layout(bool dry, size_t* total) {
             ciq = static_cast<float*>(at(sp.iq));
             csel = static_cast<int32_t*>(at(sp.sel));
             cple_V = static_cast<float*>(at(sp.ple_v));
+            if (FP4_SM80) cgdn_o = static_cast<float*>(at(sp.gdn_o));
+            if (sp.hcw_bytes) hc_cwork = static_cast<decltype(hc_cwork)>(at(sp.hcw));
         } else {
             moe_pbase = take(kern::moe_prompt_scratch_bytes(chunk_cap, moe_yfmt), "prompt: MoE scratch");
         }
@@ -1540,16 +2648,16 @@ Result<void> Core::Impl::layout(bool dry, size_t* total) {
         rctl_gpu = static_cast<RingControl*>(take(sizeof(RingControl), "prompt: control copy"));
         // 65.9 MB: a snapshot point near a read's end costs no piece of its own (README "Snapshot inside the chunk")
         if (opt.snapshots > 0)
-            stage_snap = f(static_cast<size_t>(30) * gdn::kStateFloats + qsa::kTailFloats, "prompt: snapshot staging");
+            stage_snap = f(static_cast<size_t>(kGdnLayers) * gdn::kStateFloats + qsa::kTailFloats, "prompt: snapshot staging");
     }
     ring = f(static_cast<size_t>(S + leaf_cap) * ring_rows * kW, "slots: PLE rings");   // + the leaves' spare rings
     leaf_kv = static_cast<uint8_t*>(take(qsa::kLayers * qsa::kLeafKvBytes, "engine: draft tree cells"));
     tail = f(static_cast<size_t>(S) * qsa::kTailFloats, "slots: TAIL");
-    gdn_state = f(static_cast<size_t>(S) * 30 * gdn::kStateFloats, "slots: GDN states");
+    gdn_state = f(static_cast<size_t>(S) * kGdnLayers * gdn::kStateFloats, "slots: GDN states");
     kv_pool = static_cast<uint8_t*>(take(static_cast<size_t>(kv_pages) * page_b, "KV pool"));
     if (key16) ikey16 = static_cast<uint8_t*>(take(static_cast<size_t>(kv_pages + 1) * qsa::kK16Page, "KV pool: key16 copy"));
     if (opt.test_hooks) {
-        snap_gdn = f(static_cast<size_t>(S) * 30 * gdn::kStateFloats, "test: saved states");
+        snap_gdn = f(static_cast<size_t>(S) * kGdnLayers * gdn::kStateFloats, "test: saved states");
         snap_tail = f(static_cast<size_t>(S) * qsa::kTailFloats, "test: saved states");
         if (drafter)
             snap_ring = static_cast<uint8_t*>(take(static_cast<size_t>(S) * (kern::kDraftRingKvBytes + kern::kDraftRingTagBytes),
@@ -1562,8 +2670,8 @@ Result<void> Core::Impl::layout(bool dry, size_t* total) {
         taps.Y = f(kLayers * kH, "debug taps");
         taps.w_attn = f(kLayers * 4, "debug taps");
         taps.w_mlp = f(kLayers * 4, "debug taps");
-        taps.idx = f(kLayers * 8, "debug taps");
-        taps.wts = f(kLayers * 8, "debug taps");
+        taps.idx = f(kLayers * kExpertsPerRow, "debug taps");
+        taps.wts = f(kLayers * kExpertsPerRow, "debug taps");
         taps.h = f(kH, "debug taps");
     }
     if (dry) {
@@ -1585,10 +2693,32 @@ Result<void> Core::Impl::layout(bool dry, size_t* total) {
             moe_ps.a8x = cq8, moe_ps.a8xs = cqs;
             moe_ps.a8h = cq8 + C * kH, moe_ps.a8hs = cqs + C;
         }
+#if FP4_FLASH_NEXT
+        // What carries nothing from one read to the next, and what windows never touch (share_plan, above). Not the MoE plan words in
+        // the middle of the shared region: their counters stay zero between calls.
+        const char* e = std::getenv("NIBBLER_LEND");
+        if (xplan.in_ram > 0 && !wide && !opt.score && !opt.debug && !opt.test_hooks && e && *e == '1') {
+            const size_t C = static_cast<size_t>(chunk_cap);
+            lend_at.clear();
+            if (share_bytes) {
+                uint8_t *const from = static_cast<uint8_t*>(share_base), *const words = reinterpret_cast<uint8_t*>(moe_ps.logits), *const rest = reinterpret_cast<uint8_t*>(moe_ps.spair);
+                lend_area(from, static_cast<size_t>(words - from));
+                lend_area(rest, static_cast<size_t>(from + share_bytes - rest));
+            }
+            lend_area(stage_x, static_cast<size_t>(stage_blocks) * kExpertBytes);
+            lend_area(cR, cr16_only ? C * kW * 2 : C * kW * 4);
+            lend_area(cx16, C * gdn::kValue * 2);
+        }
+#endif
     }
     FP4_CUDA(cudaMemset(ple_work, 0, ple::workspace_bytes()));
     FP4_CUDA(cudaMemset(hc_work, 0, hc::workspace_bytes()));
-    if (cgate) FP4_CUDA(cudaMemset(cgate, 0, 30 * 64 * 4));   // the row gate's words start at zero (prod.h RowGate)
+    if (cgate) FP4_CUDA(cudaMemset(cgate, 0, kGdnLayers * 64 * 4));   // the row gate's words start at zero (prod.h RowGate)
+#if FP4_SM80
+    // cudaMemset and a pageable cudaMemcpy to a card of its own return before they are done, and the engine's streams are
+    // non-blocking: they do not wait for the default stream. So every such start value is waited for here (and below).
+    FP4_CUDA(cudaDeviceSynchronize());
+#endif
     gdn_gate = opt.gdn_gate > 0;
     if (opt.gdn_gate < 0) {
         const char* e = std::getenv("NIBBLER_GDN_GATE");
@@ -1615,22 +2745,22 @@ Result<void> Core::Impl::layout(bool dry, size_t* total) {
     if (!m6) return std::unexpected(m6.error());
     history_host = static_cast<int32_t*>(m6->host), history_dev = static_cast<int32_t*>(m6->dev);
     std::memset(history_host, 0, static_cast<size_t>(S) * opt.max_context * 4);
-    auto m4 = arena->mapped(kLayers * 8 * 4, "mapped: forced routing");
+    auto m4 = arena->mapped(kLayers * kExpertsPerRow * 4, "mapped: forced routing");
     if (!m4) return std::unexpected(m4.error());
     force_host = static_cast<int32_t*>(m4->host), force_dev = static_cast<int32_t*>(m4->dev);
-    for (int i = 0; i < kLayers * 8; ++i) force_host[i] = -1;
+    for (int i = 0; i < kLayers * kExpertsPerRow; ++i) force_host[i] = -1;
     {   // the route copy (README "Model view"): 10 KB the top-k kernels of the full windows write beside their idx
-        auto m9 = arena->mapped(static_cast<size_t>(kRows) * kLayers * 8, "mapped: routes");
+        auto m9 = arena->mapped(static_cast<size_t>(kRows) * kLayers * kExpertsPerRow * sizeof(kern::MoeRoute), "mapped: routes");
         if (!m9) return std::unexpected(m9.error());
-        route_host = static_cast<uint8_t*>(m9->host), route_dev = static_cast<uint8_t*>(m9->dev);
-        std::memset(route_host, 0, static_cast<size_t>(kRows) * kLayers * 8);
+        route_host = static_cast<kern::MoeRoute*>(m9->host), route_dev = static_cast<kern::MoeRoute*>(m9->dev);
+        std::memset(route_host, 0, static_cast<size_t>(kRows) * kLayers * kExpertsPerRow * sizeof(kern::MoeRoute));
     }
     if (const char* e = std::getenv("NIBBLER_TRIM_STATS"); e && *e) {
-        auto m8 = arena->mapped(kLayers * kMaxWindow * 8 * 4, "mapped: expert stats");
+        auto m8 = arena->mapped(kLayers * kMaxWindow * kExpertsPerRow * 4, "mapped: expert stats");
         if (!m8) return std::unexpected(m8.error());
         xstat_host = static_cast<int32_t*>(m8->host), xstat_dev = static_cast<int32_t*>(m8->dev);
     }
-    if (drafter) {
+    if (drafter || mtp) {
         constexpr size_t kA = kern::kDraftAlt;
         auto m7 = arena->mapped(kWS * (kDraftCount + kA) * 8, "mapped: drafts");
         if (!m7) return std::unexpected(m7.error());
@@ -1643,10 +2773,24 @@ Result<void> Core::Impl::layout(bool dry, size_t* total) {
         std::memset(dout_ids_host, 0, kWS * (kDraftCount + kA) * 8);
         FP4_CUDA(cudaMemset(ring_end, 0, static_cast<size_t>(S) * 4));
         FP4_CUDA(cudaMemset(dslot, 0, kWS * 16));
-        FP4_CUDA(cudaMemset(qtab, 0, static_cast<size_t>(S) * sizeof(kern::DraftQ)));
+        if (qtab) FP4_CUDA(cudaMemset(qtab, 0, static_cast<size_t>(S) * sizeof(kern::DraftQ)));
+#if FP4_SM80
+        FP4_CUDA(cudaDeviceSynchronize());
+#endif
         if (const char* e = std::getenv("NIBBLER_SPEC_Q"); e && std::string_view(e) == "head") spec_src = 1;
         if (const char* e = std::getenv("NIBBLER_SPEC_QT"); e && std::atof(e) > 0) spec_qtemp = static_cast<float>(std::atof(e));
     }
+#if FP4_FLASH_NEXT
+    if (mtp) {
+        const size_t b = static_cast<size_t>(kMtpMaxDrafts) * kMtpMaxSlots * kExpertsPerRow * sizeof(kern::MoeRoute);
+        auto mr = arena->mapped(b, "mapped: routes");
+        if (!mr) return std::unexpected(mr.error());
+        mroute_host = static_cast<kern::MoeRoute*>(mr->host), mroute_dev = static_cast<kern::MoeRoute*>(mr->dev);
+        std::memset(mroute_host, 0xFF, b);
+        FP4_CUDA(cudaMemset(mt, 0, sizeof(MtpTables)));
+        FP4_CUDA(cudaDeviceSynchronize());
+    }
+#endif
     {   // snapshot pool (A17, snap_layout)
         snap_layout();
         snap_info.assign(static_cast<size_t>(opt.snapshots), SnapshotInfo{});
@@ -1681,7 +2825,7 @@ Result<void> Core::Impl::layout(bool dry, size_t* total) {
         std::memset(cctl, 0, sizeof(ChunkControl));
         if (opt.score) {
             const size_t C = static_cast<size_t>(chunk_cap), K = kScoreTop;
-            const size_t words = kScoreCtlWords + C + C * K + C * K + C * K + C + C + C * K + C + 2 * kLayers * C * 8;
+            const size_t words = kScoreCtlWords + C + C * K + C * K + C * K + C + C + C * K + C + 2 * kLayers * C * kExpertsPerRow;
             auto ms = arena->mapped(words * 4, "mapped: score rows");
             if (!ms) return std::unexpected(ms.error());
             std::memset(ms->host, 0, words * 4);
@@ -1697,12 +2841,12 @@ Result<void> Core::Impl::layout(bool dry, size_t* total) {
                 o.next_lp = reinterpret_cast<float*>(p), p += C;
                 o.g_lp = reinterpret_cast<float*>(p), p += C * K;
                 o.g_rest = reinterpret_cast<float*>(p), p += C;
-                o.force = p, p += kLayers * C * 8;
+                o.force = p, p += kLayers * C * kExpertsPerRow;
                 o.experts = p;
                 return o;
             };
             sio = carve(ms->host), sio_dev = carve(ms->dev);
-            std::memset(sio.force, 0xFF, kLayers * C * 8 * 4);   // free routing
+            std::memset(sio.force, 0xFF, kLayers * C * kExpertsPerRow * 4);   // free routing
         }
         auto m9 = arena->mapped(sizeof(RingControl), "mapped: prompt control");
         if (!m9) return std::unexpected(m9.error());
@@ -1740,10 +2884,10 @@ Result<void> Core::Impl::describe_layers() {
     auto u16 = [](const void* p) { return static_cast<const uint16_t*>(p); };
     auto hcmod = [&](const std::string& base, bool inject, hc::Module* m) -> Result<void> {
         GET(norm, base + ".hc_norm.weight", kW * 2);
-        GET(down, base + ".input_mix_weight_down.weight", 256ull * kW * 2);
-        GET(up, base + ".input_mix_weight_up.weight", 256ull * kW * 2);
+        GET(down, base + ".input_mix_weight_down.weight", 1ull * hc::kRank * kW * 2);
+        GET(up, base + ".input_mix_weight_up.weight", 1ull * hc::kRank * kW * 2);
         m->norm = u16(norm), m->down = u16(down), m->up = u16(up), m->inject = nullptr;
-        fam_bytes[0] += kW * 2 + 2.0 * 256 * kW * 2;
+        fam_bytes[0] += kW * 2 + 2.0 * hc::kRank * kW * 2;
         if (inject) {
             GET(inj, base + ".block_inject_weight.weight", 4ull * kW * 2);
             m->inject = u16(inj);
@@ -1764,23 +2908,23 @@ Result<void> Core::Impl::describe_layers() {
         if (kind[l] == model::LayerKind::gdn) {
             gdn_index[l] = ng++;
             GdnLayer g;
-            GET(pa, lname(l, "linear_attn.in_proj_a.weight"), 32ull * kH * 2);
-            GET(pb, lname(l, "linear_attn.in_proj_b.weight"), 32ull * kH * 2);
+            GET(pa, lname(l, "linear_attn.in_proj_a.weight"), 1ull * gdn::kHeads * kH * 2);
+            GET(pb, lname(l, "linear_attn.in_proj_b.weight"), 1ull * gdn::kHeads * kH * 2);
             GET(pqkv, lname(l, "linear_attn.in_proj_qkv.weight"), 1ull * gdn::kQkv * kH * 2);
             GET(pz, lname(l, "linear_attn.in_proj_z.weight"), 1ull * gdn::kValue * kH * 2);
             GET(po, lname(l, "linear_attn.out_proj.weight"), 1ull * kH * gdn::kValue * 2);
-            GET(pconv, lname(l, "linear_attn.conv1d.weight"), 8192ull * 4 * 2);
-            GET(palog, lname(l, "linear_attn.A_log"), 64);
-            GET(pdt, lname(l, "linear_attn.dt_bias"), 64);
+            GET(pconv, lname(l, "linear_attn.conv1d.weight"), 1ull * gdn::kQkv * 4 * 2);
+            GET(palog, lname(l, "linear_attn.A_log"), 2ull * gdn::kHeads);
+            GET(pdt, lname(l, "linear_attn.dt_bias"), 2ull * gdn::kHeads);
             GET(pnorm, lname(l, "linear_attn.norm.weight"), 256);
             const auto* ba = static_cast<const uint8_t*>(pa);
             // [a; b; qkv; z] stored back to back: one canonical product of 12,352 rows (its own K-plan, A1)
-            g.fused = static_cast<const uint8_t*>(pb) == ba + 32 * kH * 2 &&
-                      static_cast<const uint8_t*>(pqkv) == ba + 64 * kH * 2 &&
-                      static_cast<const uint8_t*>(pz) == ba + (64ull + gdn::kQkv) * kH * 2;
+            g.fused = static_cast<const uint8_t*>(pb) == ba + static_cast<size_t>(kOffB) * kH * 2 &&
+                      static_cast<const uint8_t*>(pqkv) == ba + static_cast<size_t>(kOffM) * kH * 2 &&
+                      static_cast<const uint8_t*>(pz) == ba + static_cast<size_t>(kOffZ) * kH * 2;
             g.in = bf16_matrix(pa, kGdnProj, kH);
-            g.a = bf16_matrix(pa, 32, kH);
-            g.b = bf16_matrix(pb, 32, kH);
+            g.a = bf16_matrix(pa, gdn::kHeads, kH);
+            g.b = bf16_matrix(pb, gdn::kHeads, kH);
             g.qkv = bf16_matrix(pqkv, gdn::kQkv, kH);
             g.z = bf16_matrix(pz, gdn::kValue, kH);
             g.out = bf16_matrix(po, kH, gdn::kValue);
@@ -1791,9 +2935,9 @@ Result<void> Core::Impl::describe_layers() {
             L.b = proj + kOffB, L.ld_b = kGdnProj;
             L.a = proj + kOffA, L.ld_a = kGdnProj;
             L.state_base = gdn_state + static_cast<size_t>(gdn_index[l]) * gdn::kStateFloats;
-            L.state_stride = 30 * gdn::kStateFloats;
+            L.state_stride = kGdnLayers * gdn::kStateFloats;
             L.stage = stage + static_cast<size_t>(gdn_index[l]) * rows_max * gdn::kRowFloats;
-            L.stage_b = L.stage + static_cast<size_t>(30) * rows_max * gdn::kRowFloats;
+            L.stage_b = L.stage + static_cast<size_t>(kGdnLayers) * rows_max * gdn::kRowFloats;
             L.qs = qs;
             L.out = r, L.ld_out = gdn::kValue;
             L.o_debug = nullptr;
@@ -1805,13 +2949,14 @@ Result<void> Core::Impl::describe_layers() {
                 C.m = cproj + kOffM, C.z = cproj + kOffZ, C.b = cproj + kOffB, C.a = cproj + kOffA;
                 C.stage = nullptr, C.qs = nullptr, C.out = nullptr;
                 C.out16 = cx16, C.ld_out16 = gdn::kValue;
+                C.o_rows = cgdn_o, C.ld_o = gdn::kValue;
                 C.slots = cctl_gpu->gslot, C.max_slots = 1;
                 C.snap = stage_snap ? stage_snap + static_cast<size_t>(gdn_index[l]) * gdn::kStateFloats : nullptr;
             }
             g.Lf = L;
             g.Lf.slots = fctl_gpu->gslot, g.Lf.max_slots = opt.slots;
             gdn.push_back(g);
-            fam_bytes[1] += (double)kGdnProj * kH * 2 + (double)kH * gdn::kValue * 2 + 8192.0 * 8 + 64 + 64 + 256 +
+            fam_bytes[1] += (double)kGdnProj * kH * 2 + (double)kH * gdn::kValue * 2 + gdn::kQkv * 8.0 + 4.0 * gdn::kHeads + 256 +
                             2.0 * gdn::kStateBytes;
         } else {
             qsa_index[l] = nq++;
@@ -1868,19 +3013,24 @@ Result<void> Core::Impl::describe_layers() {
             fam_bytes[2] += ((double)qsa::kQg + 2 * qsa::kKv + qsa::kIk) * kH * 2 + (double)kH * qsa::kOut * 2 + 1536;
         }
         // MoE (codes and scales get their moe layout in relayout())
-        GET(prouter, lname(l, "mlp.gate.weight"), 256ull * kH * 2);
+        GET(prouter, lname(l, "mlp.gate.weight"), 1ull * kern::kMoeExperts * kH * 2);
         GET(pgate, lname(l, "mlp.shared_expert_gate.weight"), 1ull * kH * 2);
-        GET(psg, lname(l, "mlp.shared_expert.gate_proj.weight"), 512ull * kH * 2);
-        GET(psu, lname(l, "mlp.shared_expert.up_proj.weight"), 512ull * kH * 2);
-        GET(psd, lname(l, "mlp.shared_expert.down_proj.weight"), 1ull * kH * 512 * 2);
-        if (static_cast<const uint8_t*>(psu) != static_cast<const uint8_t*>(psg) + 512ull * kH * 2)
+        GET(psg, lname(l, "mlp.shared_expert.gate_proj.weight"), 1ull * kern::kMoeInner * kH * 2);
+        GET(psu, lname(l, "mlp.shared_expert.up_proj.weight"), 1ull * kern::kMoeInner * kH * 2);
+        GET(psd, lname(l, "mlp.shared_expert.down_proj.weight"), 1ull * kH * kern::kMoeInner * 2);
+        if (static_cast<const uint8_t*>(psu) != static_cast<const uint8_t*>(psg) + 1ull * kern::kMoeInner * kH * 2)
             return fail("layer {}: shared expert gate_proj and up_proj are not stored back to back", l);
         const load::ExpertLayer ex = w->experts(l);
         kern::MoeLayer& M = moe[l];
         M.router = prouter, M.gate_vec = pgate, M.sh_gu = psg, M.sh_down = psd;
+#if FP4_FLASH_NEXT
+        if (xwhere) M.where = xwhere + static_cast<size_t>(l) * kern::kMoeExperts;
+        else M.fixed = static_cast<const uint8_t*>(w->plan().regions[w->plan().expert_card].ptr) + static_cast<size_t>(l) * kern::kMoeExperts * kExpertBytes;
+#else
         M.gu_codes = ex.codes, M.gu_scales = ex.scales;
         M.dn_codes = ex.codes + kern::kMoeGuCodeBytes * kern::kMoeExperts;
         M.dn_scales = ex.scales + kern::kMoeGuScaleBytes * kern::kMoeExperts;
+#endif
         M.gu_scale2 = ex.scale2;                                  // rewritten as [gu 256 | dn 256 | up 256]
         M.dn_scale2 = ex.scale2 + kern::kMoeExperts;
         M.force = nullptr;
@@ -1893,17 +3043,17 @@ Result<void> Core::Impl::describe_layers() {
                     return fail("prompt_k4x2: layer {} expert {}: input_scale not one value per layer", l, e);
         }
         if (k4x2 && !(M.sx > 0.f && M.sh > 0.f)) return fail("prompt_k4x2: layer {}: no expert input_scale", l);
-        fam_bytes[3] += (256.0 + 1 + 1024 + 2048.0 * 512 / 2048) * kH * 2 + 8.0 * kExpertBytes;
+        fam_bytes[3] += (1.0 * kern::kMoeExperts + 1 + 3 * kern::kMoeInner) * kH * 2 + 1.0 * kExpertsPerRow * kExpertBytes;
     }
     // PLE (layer c.ple_layer)
     {
         const int l = c.ple_layer;
-        GET(pk, lname(l, "ple.key_proj.weight"), 8192ull * kH * 2);
+        GET(pk, lname(l, "ple.key_proj.weight"), 1ull * kW * kH * 2);
         GET(pv, lname(l, "ple.value_proj.weight"), 1ull * kH * kH * 2);
         GET(pnk, lname(l, "ple.norm_key.weight"), kW * 2);
         GET(pnq, lname(l, "ple.norm_query.weight"), kW * 2);
         GET(pnc, lname(l, "ple.norm_conv.weight"), kW * 2);
-        GET(pconv, lname(l, "ple.conv1d.weight"), 8192ull * 4 * 2);
+        GET(pconv, lname(l, "ple.conv1d.weight"), 1ull * kW * 4 * 2);
         ple_key = bf16_matrix(pk, kW, kH);
         ple_value = bf16_matrix(pv, kH, kH);
         ple::Consts cs{};
@@ -1916,7 +3066,16 @@ Result<void> Core::Impl::describe_layers() {
         FP4_TRY(host(lname(l, "ple.ple_embedding.layer_multipliers"), cs.m, 24));
         FP4_TRY(host(lname(l, "ple.ple_embedding.ngram_heads_vocab_sizes"), cs.P, 128));
         FP4_TRY(host(lname(l, "ple.ple_embedding.ngram_heads_offsets"), cs.O, 128));
-        FP4_TRY(host(lname(l, "ple.ple_embedding.ngram_embedding.weight_scale"), &cs.scale, 4));
+        // One f32 (RadixArk's files) or one bf16, the upper half of one (NVIDIA's)
+        const std::string scale_name = lname(l, "ple.ple_embedding.ngram_embedding.weight_scale");
+        if (const load::WeightRef* r = w->find(scale_name); r && r->info->dtype == model::DType::bf16) {
+            uint16_t half = 0;
+            FP4_TRY(host(scale_name, &half, 2));
+            const uint32_t bits = static_cast<uint32_t>(half) << 16;
+            std::memcpy(&cs.scale, &bits, 4);
+        } else {
+            FP4_TRY(host(scale_name, &cs.scale, 4));
+        }
         const load::Region& tbl = w->plan().regions[w->plan().ngram_region];
         if (tbl.bytes != ple::kTableRows * ple::kRowBytes) return fail("n-gram table has {} bytes", tbl.bytes);
         ple_gather.table = static_cast<const uint8_t*>(tbl.ptr);
@@ -1937,12 +3096,55 @@ Result<void> Core::Impl::describe_layers() {
         m.ring = ring;
         m.ring_rows = ring_rows;
         m.work = ple_work;
-        fam_bytes[4] = (8192.0 + 2048) * kH * 2 + 3.0 * kW * 2 + 8192.0 * 8 + 16 * 128;
+        fam_bytes[4] = (1.0 * kW + kH) * kH * 2 + 3.0 * kW * 2 + kW * 8.0 + 16 * ple::kRowBytes;
     }
+#if FP4_FLASH_NEXT
+    if (mtp) {
+        const std::string b = "mtp.", l0 = b + "layers.0.";
+        FP4_TRY(hcmod(l0 + "attn_hyper_connection", true, &mtp_attn));
+        FP4_TRY(hcmod(l0 + "mlp_hyper_connection", true, &mtp_mlp));
+        FP4_TRY(hcmod(b + "hyper_connection_mixer", false, &mtp_mixer));
+        GET(fh, b + "fc_hidden.weight", 1ull * kH * kH * 2);
+        GET(fe, b + "fc_embedding.weight", 1ull * kH * kH * 2);
+        GET(wh, b + "pre_fc_norm_hidden.weight", kW * 2);
+        GET(we, b + "pre_fc_norm_embedding.weight", kH * 2);
+        mtp_fh = bf16_matrix(fh, kH, kH), mtp_fe = bf16_matrix(fe, kH, kH), mtp_wh = u16(wh), mtp_we = u16(we);
+        GET(pq, l0 + "self_attn.q_proj.weight", 1ull * qsa::kQg * kH * 2);
+        GET(pk, l0 + "self_attn.k_proj.weight", 1ull * qsa::kKv * kH * 2);
+        GET(pv, l0 + "self_attn.v_proj.weight", 1ull * qsa::kKv * kH * 2);
+        GET(pik, l0 + "self_attn.indexer.index_qk_proj.weight", 1ull * qsa::kIk * kH * 2);
+        GET(po, l0 + "self_attn.o_proj.weight", 1ull * kH * qsa::kOut * 2);
+        GET(nq_, l0 + "self_attn.q_norm.weight", 512);
+        GET(nk_, l0 + "self_attn.k_norm.weight", 512);
+        GET(niq, l0 + "self_attn.indexer.q_layernorm.weight", 256);
+        GET(nik, l0 + "self_attn.indexer.k_layernorm.weight", 256);
+        QsaLayer& a = mtp_q;
+        a = qsa.front();   // the buffers of the model's first attention layer: its round is over when the block runs
+        a.q = bf16_matrix(pq, qsa::kQg, kH), a.k = bf16_matrix(pk, qsa::kKv, kH), a.v = bf16_matrix(pv, qsa::kKv, kH);
+        a.ik = bf16_matrix(pik, qsa::kIk, kH), a.o = bf16_matrix(po, kH, qsa::kOut);
+        for (qsa::Layer* L : {&a.L, &a.Lc}) L->layer = qsa::kLayers, L->w = {u16(nq_), u16(nk_), u16(niq), u16(nik)}, L->leaf_kv = nullptr;
+        a.L.rwin = rwin + static_cast<size_t>(qsa::kLayers) * qsa::scratch_rwin(rows_max);
+        if (chunk_cap) a.Lc.rwin = crwin + static_cast<size_t>(qsa::kLayers) * qsa::scratch_rwin(chunk_cap);
+        GET(prouter, l0 + "mlp.gate.weight", 1ull * kern::kMoeExperts * kH * 2);
+        GET(pgate, l0 + "mlp.shared_expert_gate.weight", 1ull * kH * 2);
+        GET(psg, l0 + "mlp.shared_expert.gate_proj.weight", 1ull * kern::kMoeInner * kH * 2);
+        GET(psu, l0 + "mlp.shared_expert.up_proj.weight", 1ull * kern::kMoeInner * kH * 2);
+        GET(psd, l0 + "mlp.shared_expert.down_proj.weight", 1ull * kH * kern::kMoeInner * 2);
+        constexpr size_t half = 1ull * kern::kMoeInner * kH;
+        FP4_CUDA(cudaMemcpyAsync(mtp_sh, psg, half * 2, cudaMemcpyDeviceToDevice, stream.get()));
+        FP4_CUDA(cudaMemcpyAsync(mtp_sh + half, psu, half * 2, cudaMemcpyDeviceToDevice, stream.get()));
+        FP4_CUDA(interleave_shared(mtp_sh, kv_pool, stream.get()));
+        mtp_moe = moe[0];
+        mtp_moe.router = prouter, mtp_moe.gate_vec = pgate, mtp_moe.sh_gu = mtp_sh, mtp_moe.sh_down = psd;
+        if (xwhere) mtp_moe.where = xwhere + static_cast<size_t>(kLayers) * kern::kMoeExperts;
+        else mtp_moe.fixed = static_cast<const uint8_t*>(w->plan().regions[w->plan().expert_card].ptr) + static_cast<size_t>(kLayers) * kern::kMoeExperts * kExpertBytes;
+        mtp_moe.gu_scale2 = ms2, mtp_moe.dn_scale2 = ms2 + kern::kMoeExperts;
+    }
+#endif
     GET(phead, "lm_head.weight", 1ull * kVocab * kH * 2);
     lm_head = phead;
     fam_bytes[5] = (double)kVocab * kH * 2;
-    fam_bytes[6] = drafter ? 2048.0 * 10240 * 2 + 5.0 * 2 * 256 * 2048 * 2 : 0;   // ring commit: fc, k, v
+    fam_bytes[6] = drafter ? 2.0 * kern::kDraftHidden * (kern::kDraftTapWidth + 2.0 * kern::kDraftLayers * kern::kDraftKvHeads * kern::kDraftHeadDim) : 0;   // ring commit: fc, k, v
     GET(pemb, "model.language_model.embed_tokens.weight", 1ull * kVocab * kH * 2);
     embed = u16(pemb);
 #undef GET
@@ -2004,7 +3206,7 @@ Result<void> Core::Impl::describe_layers() {
             FP4_CUDA(kern::draft_compress(dmodel, draft_scratch, stream.get()));
         }
     }
-    if (ng != 30 || nq != qsa::kLayers) return fail("layer plan: {} GDN and {} attention layers", ng, nq);
+    if (ng != kGdnLayers || nq != qsa::kLayers) return fail("layer plan: {} GDN and {} attention layers", ng, nq);
     return {};
 }
 
@@ -2016,11 +3218,13 @@ Result<void> Core::Impl::relayout() {
     std::vector<float> s2(3ull * E);
     for (int l = 0; l < kLayers; ++l) {
         const load::ExpertLayer ex = w->experts(l);
+#if !FP4_FLASH_NEXT   // Flash-Next: the loader has put every expert into its block already
         if (ex.code_stride != 1572864 || ex.scale_stride != 196608 || ex.down_codes != kern::kMoeGuCodeBytes ||
             ex.down_scales != kern::kMoeGuScaleBytes)
             return fail("layer {}: unexpected expert layout of the loader", l);
         FP4_CUDA(relayout_experts(const_cast<uint8_t*>(ex.codes), const_cast<uint8_t*>(ex.scales), E, kv_pool,
                                   stream.get()));
+#endif
         // weight_scale_2 [e][gate, up, down] -> [gate 256 | down 256 | up 256]; gate == up is what moe assumes
         for (int e = 0; e < E; ++e) {
             const float g = ex.scale2_host[3 * e], up = ex.scale2_host[3 * e + 1], dn = ex.scale2_host[3 * e + 2];
@@ -2284,6 +3488,9 @@ Result<bool> Core::Impl::w4_side(const kern::ProdMatrix& m, const std::vector<W4
     uint8_t* dst = static_cast<uint8_t*>(const_cast<void*>(m.w));
     FP4_CUDA(cudaMemcpy(dst, cf.data(), cf.size(), cudaMemcpyHostToDevice));
     FP4_CUDA(cudaMemcpy(dst + cf.size(), sf.data(), sf.size(), cudaMemcpyHostToDevice));
+#if FP4_SM80
+    FP4_CUDA(cudaDeviceSynchronize());
+#endif
     *out = kern::ProdMatrix{kern::WFmt::nvfp4, M, K, kern::prod_chains(kern::WFmt::nvfp4, M, K), dst, dst + cf.size(), s2};
     return true;
 }
@@ -2330,6 +3537,9 @@ Result<void> Core::Impl::hess_init() {
     }
     FP4_CUDA(cudaMalloc(reinterpret_cast<void**>(&hess_n), hess.size() * 8));
     FP4_CUDA(cudaMemset(hess_n, 0, hess.size() * 8));
+#if FP4_SM80
+    FP4_CUDA(cudaDeviceSynchronize());
+#endif
     std::fprintf(stderr, "NIBBLER_W4_HESS: %zu input Hessians, %.2f GB, dump to %s\n", hess.size(), total / 1e9, e);
     return {};
 }
@@ -2429,6 +3639,9 @@ Result<void> Core::Impl::convert_stage2() {
         FP4_CUDA(cudaMemcpy(&u1, w0, 2, cudaMemcpyDeviceToHost));
         u1 ^= 1;
         FP4_CUDA(cudaMemcpy(w0, &u1, 2, cudaMemcpyHostToDevice));
+#if FP4_SM80
+        FP4_CUDA(cudaDeviceSynchronize());
+#endif
         stage2g = 0, w4 = false;
         null_weight = true;
     }
@@ -2469,6 +3682,9 @@ Result<void> Core::Impl::convert_stage2() {
                 }
             }
             FP4_CUDA(cudaMemcpy(p, buf.data(), buf.size() * 2, cudaMemcpyHostToDevice));
+#if FP4_SM80
+            FP4_CUDA(cudaDeviceSynchronize());
+#endif
             return {};
         };
         for (const GdnLayer& g : gdn) {
@@ -2561,7 +3777,7 @@ Result<void> Core::Impl::convert_stage2() {
     // measured them harmless (tests/gate/README.md, M9: their forced delta NLL is spread over the layers, about
     // +0.001 to +0.004 per layer for o_proj in layers 11-19 and +0.0026 for the shared expert of layers 20-39).
     // Gate audit: NIBBLER_GATE_LAYERS=a-b (or a) converts the attn parts and the shared expert in layers a..b instead.
-    uint64_t mask_qkv = ~0ull, mask_o = kAttnOLayers, mask_shared = kSharedLayers;
+    uint64_t mask_qkv = ~0ull, mask_o = FP4_FLASH_NEXT ? ~0ull : kAttnOLayers, mask_shared = kSharedLayers;
     if (const char* gl = std::getenv("NIBBLER_GATE_LAYERS"); gl && *gl) {
         const int lo = std::atoi(gl);
         const char* d = std::strchr(gl, '-');
@@ -2852,16 +4068,23 @@ Result<void> Core::Impl::record(int rows, bool full, bool debug, unsigned fam, i
     auto tap = [&](TapPiece a, TapPiece b = {}, TapPiece c = {}) -> Result<void> {
         return gpu::check(engine::tap(a, b, c, s), "tap");
     };
+    FP4_TRY(stage_mark("control"));
     int tap_k = 0;
     for (int l = 0; l < kLayers; ++l) {
         FP4_TRY(hc_read(hc_attn[l], l == 0 ? hc::Source::kEmbed : l == 1 ? hc::Source::kStreams : hc::Source::kFold, true));
+        FP4_TRY(stage_mark("hyper-connections"));
         if (debug) {
             FP4_TRY(tap({Wv, taps.w_attn + 4 * l, 4}, l == 0 ? TapPiece{R, taps.stream0, kW} : TapPiece{}));
         }
         if (cut_taps && l == cut_tap) FP4_CUDA(tap_rows(X, cut_taps, kH, nlive, rows, nullptr, rows, s));
-        if (with_drafter && tap_k < 5 && l == kern::kDraftTapLayers[tap_k]) {   // DFlash 2 tap k: `mixed` of this read
+        if (with_drafter && tap_k < 5 && l == tap_layer(tap_k)) {   // DFlash 2 tap k: `mixed` of this read
+#if FP4_FLASH_NEXT
+            FP4_CUDA(tap_mean(R, dmodel.nvfp4 ? static_cast<void*>(reinterpret_cast<uint16_t*>(dtaps) + tap_k * kH) : dtaps + tap_k * kH, dmodel.nvfp4,
+                              kTapLd, nlive, rows, nullptr, rows, s));
+#else
             if (dmodel.nvfp4) FP4_CUDA(tap_rows(X, reinterpret_cast<uint16_t*>(dtaps) + tap_k * kH, kTapLd, nlive, rows, nullptr, rows, s));
             else FP4_CUDA(tap_rows(X, dtaps + tap_k * kH, kTapLd, nlive, rows, nullptr, rows, s));
+#endif
             count(6, 1);
             ++tap_k;
         }
@@ -2878,10 +4101,13 @@ Result<void> Core::Impl::record(int rows, bool full, bool debug, unsigned fam, i
                     FP4_TRY(prodx(g.z, nullptr, false, X, proj + kOffZ, kGdnProj));
                     count(1, 4);
                 }
+                FP4_TRY(stage_mark("linear attention: in"));
                 FP4_CUDA(gdn::prep(g.L, rows, s));
                 FP4_CUDA(gdn::window(g.L, s));
+                FP4_TRY(stage_mark("linear attention: scan"));
                 FP4_TRY(round_z(r, gdn::kValue, g.out8, g.out));
                 FP4_TRY(prodx(g.out, &g.out8, true, r, Y, kH));
+                FP4_TRY(stage_mark("linear attention: out"));
                 count(1, x16 && !(g.out8.w && a8 && a8_out) ? 4 : 3);
             }
         } else if (fam & kQsa) {
@@ -2891,32 +4117,40 @@ Result<void> Core::Impl::record(int rows, bool full, bool debug, unsigned fam, i
             FP4_TRY(prodx(a.k, &a.k8m, false, X, k));
             FP4_TRY(prodx(a.v, &a.v8, false, X, v));
             FP4_TRY(prodx(a.ik, nullptr, false, X, ik));
+            FP4_TRY(stage_mark("attention: q k v"));
             FP4_CUDA(qsa::forward(a.L, rows, s));
+            FP4_TRY(stage_mark("attention: cells"));
             if (!a.L.out16) FP4_TRY(round_z(u, qsa::kOut, a.o8, a.o));   // out16: the merge wrote Z16
             FP4_TRY(prodx(a.o, &a.o8, true, u, Y));
+            FP4_TRY(stage_mark("attention: out"));
             count(2, x16 && !(a.o8.w && a8 && a8_out) ? 11 : 10);
         }
         FP4_TRY(hc_read(hc_mlp[l], hc::Source::kFold));
+        FP4_TRY(stage_mark("hyper-connections"));
         if (debug) FP4_TRY(tap({Wv, taps.w_mlp + 4 * l, 4}));
         if (fam & kMoe) {
             kern::MoeLayer M = moe[l];
-            if (debug) M.force = force_dev + 8 * l;
+            if (debug) M.force = force_dev + kExpertsPerRow * l;
             if (many) {   // moe_prompt equals moe() per row (src/kern/moe README); no route copy (the model view skips wide rounds)
                 FP4_CUDA(kern::moe_prompt(M, X, kH, Y, kH, rows, nlive, moe_ps, s));
                 count(3, 8);
             } else {
-                if (full && !debug) M.route = route_dev + 8 * l, M.route_ld = kLayers * 8;   // [row][layer][rank]
+                if ((full || FP4_FLASH_NEXT) && !debug) M.route = route_dev + kExpertsPerRow * l, M.route_ld = kLayers * kExpertsPerRow;   // [row][layer][rank]
+#if FP4_FLASH_NEXT
+                cpu_mail(M);
+#endif
                 FP4_CUDA(kern::moe(M, X, kH, Y, kH, rows, nlive, moe_s, s));
+                FP4_TRY(stage_mark("experts"));
                 count(3, moe_s.a8x ? 8 : 4);   // start (router + top-k + shared gate+up), routed gate+up, down, shared down
             }
             if (xstat_dev && full && !debug && !many)
-                FP4_TRY(tap({reinterpret_cast<const float*>(moe_s.idx), reinterpret_cast<float*>(xstat_dev) + l * kMaxWindow * 8,
-                             rows * 8}));
+                FP4_TRY(tap({reinterpret_cast<const float*>(moe_s.idx), reinterpret_cast<float*>(xstat_dev) + l * kMaxWindow * kExpertsPerRow,
+                             rows * kExpertsPerRow}));
         }
         if (debug) {
             FP4_TRY(tap({R, taps.R + static_cast<size_t>(l) * kW, kW}, {Y, taps.Y + static_cast<size_t>(l) * kH, kH},
-                        {moe_s.w, taps.wts + 8 * l, 8}));
-            FP4_TRY(tap({reinterpret_cast<const float*>(moe_s.idx), taps.idx + 8 * l, 8}));
+                        {moe_s.w, taps.wts + kExpertsPerRow * l, kExpertsPerRow}));
+            FP4_TRY(tap({reinterpret_cast<const float*>(moe_s.idx), taps.idx + kExpertsPerRow * l, kExpertsPerRow}));
         }
         if (l == 0 && (fam & kPle)) {
             ple::Gather g = ple_gather;
@@ -2932,11 +4166,13 @@ Result<void> Core::Impl::record(int rows, bool full, bool debug, unsigned fam, i
             ple::Mix m = ple_mix;
             m.rows = ctl_gpu->prow, m.nrows = nlive;
             FP4_CUDA(ple::mix_rows(m, rows, s));
+            FP4_TRY(stage_mark("PLE"));
             count(4, 4);
         }
     }
     if (full) {
         FP4_TRY(hc_read(hc_mixer, hc::Source::kFold));
+        FP4_TRY(stage_mark("hyper-connections"));
         if (debug) FP4_TRY(tap({X, taps.h, kH}));
         if (fam & kHead) {
             kern::HeadOut ho;
@@ -2977,6 +4213,7 @@ Result<void> Core::Impl::record(int rows, bool full, bool debug, unsigned fam, i
                 FP4_CUDA(kern::head(lm_head, kern::XFmt::f32, X, kH, rows, nlive, kTopK, ho, head_scratch, s));
                 count(5, 3);
             }
+            FP4_TRY(stage_mark("head"));
             if (!debug) {
                 AcceptArgs a;
                 a.slots = ctl_gpu->acc, a.max_slots = ws, a.ids = ctl_gpu->ids;
@@ -2985,7 +4222,7 @@ Result<void> Core::Impl::record(int rows, bool full, bool debug, unsigned fam, i
                 a.gdn_keep = &ctl_gpu->gslot[0].keep, a.gdn_stride = sizeof(gdn::Slot) / 4;
                 a.qsa_keep = &ctl_gpu->qslot[0].keep, a.qsa_stride = sizeof(qsa::Slot) / 4;
                 a.out = acc_dev;
-                if (drafter) a.ring_end = ring_end, a.draft_slot = dslot, a.qtab = qtab;
+                if (drafter || mtp) a.ring_end = ring_end, a.draft_slot = dslot, a.qtab = qtab;
                 a.gdn_take = &ctl_gpu->gslot[0].take, a.qsa_take = &ctl_gpu->qslot[0].take;
                 a.drow = reinterpret_cast<int32_t*>(ctl_gpu->drow);
                 FP4_CUDA(accept(a, s));
@@ -3003,8 +4240,12 @@ Result<void> Core::Impl::record(int rows, bool full, bool debug, unsigned fam, i
                        pages_dev, ld_pages, kv8};
         cm.ikey16 = ikey16, cm.ikey16_leaf = kv_pages;   // Key16: a kept leaf's copy too
         FP4_CUDA(qsa::commit(cm, s));
+        FP4_TRY(stage_mark("accept and commit"));
         count(2, 1);
     }
+#if FP4_FLASH_NEXT
+    if (mtp && !debug && (fam & kDraft)) FP4_TRY(record_mtp(rows, full, draft_slots));
+#endif
     if (with_drafter) {
         // DFlash 2 ring commit of the window's rows (A11): in a round only rows below ring_end (the kept ones) land;
         // the prompt form keeps every row.
@@ -3019,6 +4260,7 @@ Result<void> Core::Impl::record(int rows, bool full, bool debug, unsigned fam, i
                 FP4_CUDA(kern::draft_commit(dmodel, rings, dtaps + static_cast<size_t>(r0) * kTapLd, kTapLd, ctl_gpu->drow + r0,
                                             nc, cnt, full ? ring_end : nullptr, draft_scratch, s));
         }
+        FP4_TRY(stage_mark("drafts: rows of the window"));
         count(6, 13);
         // The block for the first draft_slots slots' new anchors -> drafts and shares (mapped): one draft_round call
         // for all of them (src/kern/draft: above 4 slots its products run as tiles, each weight read once), the live
@@ -3027,12 +4269,137 @@ Result<void> Core::Impl::record(int rows, bool full, bool debug, unsigned fam, i
             kern::DraftOut o{dout_ids_dev, dout_q_dev, dout_alt_dev, dout_altq_dev, ctl_gpu->dsamp, qtab};
             FP4_CUDA(kern::draft_round(dmodel, rings, reinterpret_cast<const kern::DraftSlot*>(dslot), draft_slots,
                                        &ctl_gpu->ds_n, o, draft_scratch, s));
+            FP4_TRY(stage_mark("drafts: the block"));
             count(6, 92);
         }
     }
     FP4_CUDA(gpu::enqueue_done(s, done.device_ptr(), 1, true));
     return {};
 }
+
+#if FP4_FLASH_NEXT
+// The MTP block after a round (mtp.h: A, and with `drafted` slots B and S). R holds the streams before the final mixer: the
+// round's last read has folded the last layer's experts into them.
+Result<void> Core::Impl::record_mtp(int rows, bool full, int drafted) {
+    static_assert(kVocab == 248320 && kMtpMaxDrafts == kDraftCount && kMtpMaxSlots == kWS && kMtpMaxRows == kRows);
+    using kern::XFmt;
+    cudaStream_t s = stream.get();
+    const int* nlive = &ctl_gpu->nrows;
+    const int D = std::min(drafted, ws), layer = qsa::kLayers, steps = mtp_steps(drafted);
+    MtpPlan p;
+    p.nrows = nlive, p.ids = ctl_gpu->ids, p.slots = ctl_gpu->qslot, p.max_slots = ws;
+    p.anchor = dslot, p.host_next = full ? nullptr : ctl_gpu->mnext;
+    p.drafted = D, p.n_drafted = &ctl_gpu->ds_n;
+    FP4_CUDA(mtp_plan(p, mt, s));
+    // the streams of the next step from those before the mixer (h) and the token that follows
+    auto enter = [&](const float* h, const int32_t* next, const int32_t* n, const int32_t* n4, int cap, float* to) -> Result<void> {
+        FP4_CUDA(mtp_in({h, mtp_wh, mtp_we, embed, next, n, mxh, mxe, nullptr}, cap, s));
+        FP4_CUDA(kern::prod_rows(mtp_fh, XFmt::x16, mxh, kH, to, kH, 4 * cap, n4, s));
+        FP4_CUDA(kern::prod_rows(mtp_fe, XFmt::x16, mxe, kH, mE, kH, cap, n, s));
+        FP4_CUDA(mtp_add(to, mE, n, cap, s));
+        return {};
+    };
+    auto read = [&](const hc::Module& m, hc::Source src, float* r, const float* y, float* w_io, float* x, const int32_t* n, int cap) -> Result<void> {
+        hc::Read rd{};
+        rd.m = m, rd.src = src, rd.R = r, rd.y = y, rd.w_in = w_io, rd.emb = embed, rd.ids = ctl_gpu->ids, rd.ids_stride = 1;
+        rd.mixed = x, rd.w_out = w_io, rd.nrows = n, rd.work = hc_work;
+        return gpu::check(hc::read_window(rd, cap, s), "hc::read_window (MTP)");
+    };
+    auto prod = [&](const kern::ProdMatrix& m, const float* x, float* y, const int32_t* n, int cap) -> Result<void> {
+        return gpu::check(kern::prod(m, XFmt::f32, x, m.K, y, m.M, cap, n, s), "prod (MTP)");
+    };
+    auto commit = [&](const qsa::Slot* slots, int n, float* to) -> Result<void> {
+        qsa::Commit cm{slots, n, to, mtp_q.L.rwin, 0};
+        cm.kv8 = kv8, cm.first = layer, cm.count = 1;
+        return gpu::check(qsa::commit(cm, s), "qsa::commit (MTP)");
+    };
+    // a prompt window has no final read: the last layer's experts are still to be folded into its streams
+    if (!full) FP4_TRY(read(hc_mixer, hc::Source::kFold, R, Y, Wv, X, nlive, rows));
+    // A: every row of the window
+    FP4_TRY(enter(R, mt->next, nlive, &mt->n4, rows, mR));
+    FP4_TRY(read(mtp_attn, hc::Source::kStreams, mR, nullptr, Wv, X, nlive, rows));
+    FP4_TRY(prod(mtp_q.k, X, k, nlive, rows));
+    FP4_TRY(prod(mtp_q.v, X, v, nlive, rows));
+    FP4_TRY(prod(mtp_q.ik, X, ik, nlive, rows));
+    {
+        qsa::Layer L = mtp_q.L;
+        L.slots = mt->a, L.max_slots = ws;
+        L.qn = nullptr, L.iq = nullptr, L.hist = nullptr;   // keys and values only
+        FP4_CUDA(qsa::prep(L, rows, s));
+        FP4_TRY(commit(mt->a, ws, tail));
+    }
+    FP4_TRY(stage_mark("drafts: keys of the window"));
+    if (D < 1) return {};
+    // B: the last kept row of each drafted slot; then S, a row per further draft
+    FP4_CUDA(mtp_pick(mt, mR, X, Wv, mRb, mXb, mWb, D, s));
+    const int32_t* nd = &mt->nd;
+    for (int j = 0; j < steps; ++j) {
+        if (j) {
+            FP4_TRY(enter(mRb, mt->draft, nd, &mt->nd4, D, mRb));
+            FP4_TRY(read(mtp_attn, hc::Source::kStreams, mRb, nullptr, mWb, mXb, nd, D));
+        }
+        if (j == 1) FP4_CUDA(mtp_tail_copy(mt, tail, mtail, D, s));   // the guesses' index keys stay out of the slots' own
+        FP4_TRY(stage_mark("drafts: in and hyper-conn."));
+        FP4_TRY(prod(mtp_q.q, mXb, q, nd, D));
+        FP4_TRY(prod(mtp_q.k, mXb, k, nd, D));
+        FP4_TRY(prod(mtp_q.v, mXb, v, nd, D));
+        FP4_TRY(prod(mtp_q.ik, mXb, ik, nd, D));
+        qsa::Layer L = mtp_q.L;
+        L.slots = mt->step[j], L.max_slots = D, L.tail = j ? mtail : tail;
+        FP4_CUDA(qsa::forward(L, D, s));
+        if (j == 0 || j + 1 < steps) FP4_TRY(commit(mt->step[j], D, L.tail));
+        FP4_TRY(prod(mtp_q.o, u, mYb, nd, D));
+        FP4_TRY(stage_mark("drafts: attention"));
+        FP4_TRY(read(mtp_mlp, hc::Source::kFold, mRb, mYb, mWb, mXb, nd, D));
+        FP4_TRY(stage_mark("drafts: in and hyper-conn."));
+        kern::MoeLayer M = mtp_moe;
+        M.route = mroute_dev + static_cast<size_t>(j) * kMtpMaxSlots * kExpertsPerRow, M.route_ld = kExpertsPerRow;
+        cpu_mail(M);
+        FP4_CUDA(kern::moe(M, mXb, kH, mYb, kH, D, nd, moe_s, s));
+        FP4_TRY(stage_mark("drafts: experts"));
+        FP4_TRY(read(mtp_mixer, hc::Source::kFold, mRb, mYb, mWb, mXb, nd, D));
+        FP4_TRY(stage_mark("drafts: in and hyper-conn."));
+        kern::HeadOut ho;
+        ho.logits = mlogits, ho.ldl = kVocab;
+        ho.argmax = mhead->argmax, ho.max_logit = mhead->max_logit, ho.lse = mhead->lse;
+        if (mhead4) {
+            static_assert(kMtpBest <= kTopK);
+            ho.top_id = mhead->top_id, ho.top_logit = mhead->top_logit, ho.top_logprob = mhead->top_logprob;
+            FP4_CUDA(kern::prod(mtp_lm, XFmt::f32, mXb, kH, mlogits, kVocab, D, nd, s));
+            FP4_CUDA(kern::head_select(D, nd, kMtpBest, ho, head_scratch, s));
+            FP4_CUDA(mtp_rescore(static_cast<const uint16_t*>(lm_head), mXb, mhead->top_id, nd, mhead->argmax, D, s));
+        } else {
+            FP4_CUDA(kern::head(lm_head, XFmt::f32, mXb, kH, D, nd, 0, ho, head_scratch, s));
+        }
+        FP4_CUDA(mtp_out(mt, mhead->argmax, mhead->max_logit, mhead->lse, dout_ids_dev, dout_q_dev, kDraftCount, j, D, s));
+        FP4_TRY(stage_mark("drafts: head"));
+    }
+    return {};
+}
+
+// The block's experts into their places on the card and in RAM (the loader leaves them out: the checkpoint has them in FP8).
+Result<void> Core::Impl::mtp_experts() {
+    const load::LoadPlan& pl = w->plan();
+    const std::filesystem::path file = std::filesystem::path(opt.model_dir) / "nibbler-mtp-experts.bin";
+    uint8_t* const all = static_cast<uint8_t*>(pl.regions[pl.expert_card].ptr);
+    auto got = load::load_mtp_experts(pl.main, pl.config, file, [&](int e, const uint8_t* block) -> Result<void> {
+        const int i = kLayers * kern::kMoeExperts + e;
+        const ExpertMover::Place at = mover ? mover->place(i) : ExpertMover::Place{true, i};
+        if (at.card) FP4_CUDA(cudaMemcpy(mover ? expert_at(at, true) : all + static_cast<size_t>(i) * kExpertBytes, block, kExpertBytes, cudaMemcpyHostToDevice));
+        else std::memcpy(expert_at(at, true), block, kExpertBytes);
+        return {};
+    });
+    if (!got) return fail_with("the MTP block's experts", got.error());
+    if (got->block_bytes != kExpertBytes) return fail("an expert of the MTP block has {} bytes, its kernel reads {}", got->block_bytes, kExpertBytes);
+    std::vector<float> s2(got->gu2);
+    s2.insert(s2.end(), got->dn2.begin(), got->dn2.end());
+    FP4_CUDA(cudaMemcpy(ms2, s2.data(), s2.size() * 4, cudaMemcpyHostToDevice));
+    FP4_CUDA(cudaDeviceSynchronize());
+    mtp_note = std::format("up to {} drafts per round, its experts {} in {:.1f} s{}", mtp, got->converted ? "converted from FP8" : "read from nibbler-mtp-experts.bin",
+                           got->seconds, got->note.empty() ? "" : " (" + got->note + ")");
+    return {};
+}
+#endif
 
 // One prompt chunk of `rows` = the bucket's capacity (design A16): layer by layer over the whole chunk with the chunk
 // kernels (hc::read_chunk, prod_rows tiles, gdn::chunk, qsa::prompt, moe_prompt, PLE gather_rows / mix_rows), every
@@ -3069,6 +4436,11 @@ Result<void> Core::Impl::record_chunk(int rows, int l0, int l1, bool score, bool
         FP4_CUDA(ple::gather_grid(pg, rows, ple_ctas, ple_side.get(), false));
         FP4_CUDA(cudaEventRecord(ple_ev.join, ple_side.get()));
     }
+    FP4_TRY(stage_mark("control"));
+    kern::MoePromptScratch moe_ps = this->moe_ps;   // with the marks of the experts' steps, when the stages are timed
+    if (st_times.live)
+        moe_ps.mark = [](void* to, const char* name) { return static_cast<Impl*>(to)->stage_mark(name) ? cudaSuccess : cudaErrorUnknown; },
+        moe_ps.mark_to = this;
     using kern::XFmt;
     // The read writes `mixed` already rounded for the products that read it (hc::Read::mixed_bf16 / mixed_f16, the
     // same values as prod_round_rows): bf16 rows into cx16 (GDN / QSA input products, the score head) or bf16 + f16
@@ -3157,7 +4529,7 @@ Result<void> Core::Impl::record_chunk(int rows, int l0, int l1, bool score, bool
         return gpu::check(hess_accum(x ? x : cx16, K, K, nlive, rows, hess[i].H, hess_n + i, s), "hess_accum");
     };
     int tap_k = 0;
-    while (tap_k < 5 && kern::kDraftTapLayers[tap_k] < l0) ++tap_k;
+    while (tap_k < 5 && tap_layer(tap_k) < l0) ++tap_k;
     auto nvfp4 = [&](const kern::ProdMatrix& m, const kern::K8Matrix& m8) {
         return m.fmt == kern::WFmt::nvfp4 && !(pk8 && m8.w);
     };
@@ -3170,7 +4542,7 @@ Result<void> Core::Impl::record_chunk(int rows, int l0, int l1, bool score, bool
     // NIBBLER_W4_HESS collects (hacc reads u, xb and hs).
     const bool tail_dead = dead_tail && !score && l1 == kLayers && hess.empty();
     for (int l = l0; l < l1; ++l) {
-        const bool tap = drafter && tap_k < 5 && l == kern::kDraftTapLayers[tap_k];
+        const bool tap = drafter && tap_k < 5 && l == tap_layer(tap_k);
         // dense_w4: the NVFP4 in-projections read f16 rows: a GDN layer's only product is in_proj (f16 into cx16, no
         // bf16 rows); an attention layer's q / k (NVFP4) read f16 rows in the MoE scratch's xh (free until the MLP
         // read), its v / index key (BF16 or K8) the bf16 rows in cx16
@@ -3182,13 +4554,20 @@ Result<void> Core::Impl::record_chunk(int rows, int l0, int l1, bool score, bool
         }
         FP4_TRY(hc_read(hc_attn[l], l == 0 ? hc::Source::kEmbed : l == 1 ? hc::Source::kStreams : hc::Source::kFold, tap,
                         xb, xh));
+        FP4_TRY(stage_mark("hyper-connections"));
         FP4_TRY(hacc(l, 0, kH));
         if (tap) {
+#if FP4_FLASH_NEXT
+            if (r16) return fail("DFlash 2 taps need the f32 streams");
+            FP4_CUDA(tap_mean(cR, dmodel.nvfp4 ? static_cast<void*>(reinterpret_cast<uint16_t*>(taps_ring) + tap_k * kH) : taps_ring + tap_k * kH,
+                              dmodel.nvfp4, kTapLd, nlive, rows, &cctl_gpu->tap_off, kRingTapRows, s));
+#else
             if (dmodel.nvfp4)
                 FP4_CUDA(tap_rows(cX, reinterpret_cast<uint16_t*>(taps_ring) + tap_k * kH, kTapLd, nlive, rows,
                                   &cctl_gpu->tap_off, kRingTapRows, s));
             else
                 FP4_CUDA(tap_rows(cX, taps_ring + tap_k * kH, kTapLd, nlive, rows, &cctl_gpu->tap_off, kRingTapRows, s));
+#endif
             ++tap_k;
         }
         if (kind[l] == model::LayerKind::gdn) {
@@ -3203,6 +4582,7 @@ Result<void> Core::Impl::record_chunk(int rows, int l0, int l1, bool score, bool
                 FP4_TRY(prod16(g.qkv, cproj + kOffM, kGdnProj));
                 FP4_TRY(prod16(g.z, cproj + kOffZ, kGdnProj));
             }
+            FP4_TRY(stage_mark("linear attention: in"));
             // out_proj behind the scan (row gate, README "GDN out_proj behind the scan"): the scan publishes its
             // finished rows, the product's first tiles run on the 16 SMs the scan leaves free. The tile paths only
             // (the K8 32-row slices of small chunks wait for the whole scan).
@@ -3224,6 +4604,7 @@ Result<void> Core::Impl::record_chunk(int rows, int l0, int l1, bool score, bool
             // and the drafter kept 4.5 % fewer tokens per round on the speed test's prompts (prompt_k8_min, README)
             if (gdnc && pk8) FP4_CUDA(gdn::chunk_wy(Lc, s));
             else FP4_CUDA(gdn::chunk(Lc, s));   // r as bf16 rows into cx16 (out16)
+            FP4_TRY(stage_mark("linear attention: scan"));
             const kern::RowGate rg{gw, gdn::kHeads, gw + gdn::kHeads};
             if (o4 && !gated) {
                 FP4_TRY(prod4o(g.out, cY, kH));
@@ -3249,6 +4630,7 @@ Result<void> Core::Impl::record_chunk(int rows, int l0, int l1, bool score, bool
             } else {
                 FP4_TRY(prod16(g.out, cY, kH));
             }
+            FP4_TRY(stage_mark("linear attention: out"));
             FP4_TRY(hacc(l, 1, gdn::kValue));
         } else {
             const QsaLayer& a = qsa[qsa_index[l]];
@@ -3264,17 +4646,20 @@ Result<void> Core::Impl::record_chunk(int rows, int l0, int l1, bool score, bool
                 // KV only: no queries, no index queries; no histogram (it holds ctile rows, qsa::prep zeroes rows_cap)
                 Lk.qn = nullptr, Lk.iq = nullptr, Lk.hist = nullptr;
                 FP4_CUDA(qsa::prep(Lk, rows, s));
+                FP4_TRY(stage_mark("attention: last layer"));
                 continue;
             }
             FP4_TRY(pq(a.q8, a.q, cproj + kCq, kGdnProj));
             FP4_TRY(pq(a.k8m, a.k, cproj + kCk, kGdnProj));
             FP4_TRY(pq(a.v8, a.v, cproj + kCv, kGdnProj));
             FP4_TRY(prod16(a.ik, cproj + kCik, kGdnProj));
+            FP4_TRY(stage_mark("attention: q k v"));
             const bool o4 = nvfp4(a.o, a.o8);   // prompt_k8: o8 (K8) instead of the NVFP4 o_proj
             qsa::Layer Lc = a.Lc;
             Lc.out16_h = Lc.out16_h && o4;     // the K8 o_proj reads bf16 rows
             Lc.a16 = a16 && pk8;               // prompt_a16: only the K8 chunks (as prompt_gdnc), kv8 pages only
             FP4_CUDA(qsa::prompt(Lc, rows, std::min(ctile, rows), s));   // u as bf16 rows into cx16 (out16)
+            FP4_TRY(stage_mark("attention: cells"));
             for (int qi = 0; qi < kQdumpLayers; ++qi)
                 if (qdump[qi] && !score && qsa_index[l] == kQdumpLayer[qi])
                     FP4_CUDA(dump_iq(Lc.iq, nlive, rows, &cctl_gpu->qslot[0].pos0, qdump[qi], qdump_rows, s));
@@ -3286,9 +4671,11 @@ Result<void> Core::Impl::record_chunk(int rows, int l0, int l1, bool score, bool
                                                     kern::Prod8RowsLaunch{opt.k8_loop_rows}),
                                    "prod8_rows (o_proj)"));
             } else FP4_TRY(prod16(a.o, cY, kH));
+            FP4_TRY(stage_mark("attention: out"));
             FP4_TRY(hacc(l, 1, qsa::kOut));
         }
         FP4_TRY(hc_read(hc_mlp[l], hc::Source::kFold, false, moe_ps.xb, moe_ps.xh));
+        FP4_TRY(stage_mark("hyper-connections"));
         FP4_TRY(hacc(l, 2, kH, moe_ps.xb));
         if (score) {   // score mode (A7): routing given per row (or its own), the experts used recorded
             kern::MoeLayer M = moe[l];
@@ -3299,6 +4686,11 @@ Result<void> Core::Impl::record_chunk(int rows, int l0, int l1, bool score, bool
         } else {
             kern::MoeLayer M = moe[l];
             M.a4 = k4x2 && pk8;   // prompt_k4x2: the K8 chunks only (README "k4x2 routed experts in K8 prompt chunks")
+#if FP4_FLASH_NEXT
+            if (croute_dev) M.route = croute_dev + static_cast<size_t>(l) * kExpertsPerRow, M.route_ld = kLayers * kExpertsPerRow;
+            if (xcount_dev) M.counts = xcount_dev + static_cast<size_t>(l) * kern::kMoeExperts;
+            if (rec_stage) M.where = xstage + static_cast<size_t>(l) * kern::kMoeExperts;
+#endif
             FP4_CUDA(kern::moe_prompt(M, moe_ps.xb, moe_ps.xh, kH, cY, kH, rows, nlive, moe_ps, s));
         }
         FP4_TRY(hacc(l, 3, kern::kMoeInner, moe_ps.hs));   // the shared expert's hs (bf16 for the K8 one)
@@ -3316,16 +4708,41 @@ Result<void> Core::Impl::record_chunk(int rows, int l0, int l1, bool score, bool
             m.R16 = r16 ? cR16 : nullptr;   // prompt_r16: the hc reads' BF16 streams
             m.pring = cple_ring, m.pring_rows = cple_ring_rows;   // a chunk is one sequence, consecutive positions
             FP4_CUDA(ple::mix_rows(m, rows, s));
+            FP4_TRY(stage_mark("PLE"));
         }
     }
+#if FP4_FLASH_NEXT
+    if (mtp && l1 == kLayers && !score) {
+        // The MTP block's keys and values (mtp.h, A): the streams after the last layer's experts, then its attention's inputs.
+        // Every buffer in cproj (65.9 KB per row) is free here; the reads' workspace lies there too, so nothing stays across one.
+        FP4_TRY(hc_read(hc_mixer, hc::Source::kFold, false, cx16, nullptr));   // for the fold; its rows are not used
+        const size_t C = static_cast<size_t>(chunk_cap);
+        uint16_t* const xh = reinterpret_cast<uint16_t*>(cproj);
+        uint16_t* const xe = xh + 4 * C * kH;
+        float* const e = reinterpret_cast<float*>(xe + C * kH);
+        static_assert(4 * kH * 2 + kH * 2 + kH * 4 <= kGdnProj * 4);
+        FP4_CUDA(mtp_in({cR, mtp_wh, mtp_we, embed, cctl_gpu->next, nlive, xh, xe, nullptr}, rows, s));
+        FP4_CUDA(kern::prod_rows(mtp_fh, XFmt::x16, xh, kH, cR, kH, 4 * rows, &cctl_gpu->n4, s));
+        FP4_CUDA(kern::prod_rows(mtp_fe, XFmt::x16, xe, kH, e, kH, rows, nlive, s));
+        FP4_CUDA(mtp_add(cR, e, nlive, rows, s));
+        FP4_TRY(hc_read(mtp_attn, hc::Source::kStreams, false, cx16, nullptr));
+        FP4_TRY(prod16(mtp_q.k, cproj + kCk, kGdnProj));
+        FP4_TRY(prod16(mtp_q.v, cproj + kCv, kGdnProj));
+        FP4_TRY(prod16(mtp_q.ik, cproj + kCik, kGdnProj));
+        qsa::Layer Lk = mtp_q.Lc;
+        Lk.qn = nullptr, Lk.iq = nullptr, Lk.hist = nullptr;   // keys and values only
+        FP4_CUDA(qsa::prep(Lk, rows, s));
+    }
+#endif
     if (l1 == kLayers) {
         // a snapshot point inside this chunk (ChunkControl::snap > 0): its TAIL, from the slot's TAIL before the
         // commit below changes it (the GDN states were stored by gdn::chunk)
         if (stage_snap && !score)
             FP4_CUDA(snapshot_tail(&cctl_gpu->snap, &cctl_gpu->qslot[0].pos0, &cctl_gpu->qslot[0].state, tail, crwin,
-                               qsa::scratch_rwin(chunk_cap), stage_snap + static_cast<size_t>(30) * gdn::kStateFloats, s));
+                               qsa::scratch_rwin(chunk_cap), stage_snap + static_cast<size_t>(kGdnLayers) * gdn::kStateFloats, s));
         qsa::Commit cm{cctl_gpu->qslot, 1, tail, crwin, qsa::scratch_rwin(chunk_cap)};
         cm.kv8 = kv8;
+        if (mtp && !score) cm.count = qsa::kPoolLayers;
         FP4_CUDA(qsa::commit(cm, s));
     }
     if (score) {
@@ -3366,6 +4783,7 @@ Result<void> Core::Impl::record_chunk(int rows, int l0, int l1, bool score, bool
             FP4_CUDA(score_select(sa, s));
         }
     }
+    FP4_TRY(stage_mark("commit"));
     FP4_CUDA(gpu::enqueue_done(s, done.device_ptr(), 1, true));
     return {};
 }
@@ -3469,6 +4887,11 @@ Result<int> Core::Impl::fill(std::span<const WindowIn> in, Mode mode) {
             if (t < 0 || t >= kVocab) return fail("token id {} out of range", t);
         if (wi.force_keep > W) return fail("force_keep {} > {} rows", wi.force_keep, W);
         FP4_TRY(map_pages(s, st.pos + W));
+        if (mtp) {
+            if (static_cast<int>(st.pages.size()) < ld_pages) pages_host[static_cast<size_t>(s) * ld_pages + st.pages.size()] = mtp_page[static_cast<size_t>(s)];
+            c.mnext[i] = next_id[static_cast<size_t>(s)] >= 0 ? next_id[static_cast<size_t>(s)] : wi.tokens[static_cast<size_t>(W) - 1];
+            next_id[static_cast<size_t>(s)] = -1;
+        }
         int32_t* hist_row = history_host + static_cast<size_t>(s) * opt.max_context;
         for (int j = 0; j < W; ++j) {
             const int32_t t = wi.tokens[static_cast<size_t>(j)];
@@ -3551,7 +4974,7 @@ Result<int> Core::Impl::fill(std::span<const WindowIn> in, Mode mode) {
     for (size_t i = static_cast<size_t>(nd); i < in.size(); ++i)
         if (mode == Mode::decode && in[i].draft) return fail("the drafted slots must come first in a window");
     c.ds_n = nd;
-    if (nd && !drafter) return fail("a drafted window needs the drafter (CoreOptions::drafter)");
+    if (nd && !drafter && !mtp) return fail("a drafted window needs the drafter (CoreOptions::drafter)");
     if (nd > 1 && !have_multi) return fail("{} drafted slots in one window need CoreOptions::multi_draft", nd);
     if (nd > kDraftSlotsPerCall) return fail("{} drafted slots in one window: at most {}", nd, kDraftSlotsPerCall);
     return n;
@@ -3583,10 +5006,21 @@ void Core::Impl::collect(std::span<const WindowIn> in, Mode mode, std::span<Wind
             o.drafted = true;
             std::copy(dout_ids_host + i * kDraftCount, dout_ids_host + (i + 1) * kDraftCount, o.draft);
             std::copy(dout_q_host + i * kDraftCount, dout_q_host + (i + 1) * kDraftCount, o.draft_q);
+            if (mtp)   // places this round did not draft for: ids of an earlier one, never worth offering
+                for (int j = mtp_steps(ctl->ds_n); j < kDraftCount; ++j) o.draft_q[j] = 0.f;
             std::copy(dout_alt_host + i * kDraftAlt, dout_alt_host + (i + 1) * kDraftAlt, o.alt);
             std::copy(dout_altq_host + i * kDraftAlt, dout_altq_host + (i + 1) * kDraftAlt, o.alt_q);
         }
         SlotState& st = slot[wi.slot];
+        if ((mtp || dflash2) && mode == Mode::decode) {   // how good the drafts are, whether this round offered them or others
+            for (int j = 0; wi.force_keep < 0 && j < std::min(st.guessed, o.emitted); ++j) {
+                ++g_seen[j];
+                if (st.guess[j] != o.token[j]) break;
+                ++g_hit[j];
+            }
+            st.guessed = o.drafted && o.keep > 0 ? (mtp ? mtp_steps(ctl->ds_n) : kDraftCount) : 0;
+            std::copy(o.draft, o.draft + kDraftCount, st.guess);
+        }
         for (int j = 0; j < o.keep; ++j) {
             const int32_t t = j == 1 && o.taken ? wi.leaves[static_cast<size_t>(o.taken) - 1] : wi.tokens[static_cast<size_t>(j)];
             st.prev2 = st.prev1, st.prev1 = t;
@@ -3594,6 +5028,8 @@ void Core::Impl::collect(std::span<const WindowIn> in, Mode mode, std::span<Wind
         if (o.taken)   // the kept leaf holds position p + 1 (fill wrote row 1's token there)
             history_host[static_cast<size_t>(wi.slot) * opt.max_context + st.pos + 1] = wi.leaves[static_cast<size_t>(o.taken) - 1];
         st.pos += o.keep;
+        if (wi.source >= 0) st.source = wi.source + o.keep, st.source_age = 0;
+        else st.source_age = std::min(st.source_age + o.keep, 1 << 20);
         const gdn::Slot& g = ctl->gslot[i];
         if (!(g.flags & gdn::kInPlace) && o.keep > 0) st.pkeep = o.keep, st.prow0 = g.row0, st.palt = o.taken ? W + o.taken - 1 : 1;
         if (i < out.size()) out[i] = o;
@@ -3602,6 +5038,9 @@ void Core::Impl::collect(std::span<const WindowIn> in, Mode mode, std::span<Wind
 
 Result<void> Core::Impl::run_window(std::span<const WindowIn> in, Mode mode, std::span<WindowOut> out, const gpu::Graph* g) {
     if (out.size() < in.size()) return fail("window: {} results for {} slots", out.size(), in.size());
+#if FP4_FLASH_NEXT
+    FP4_TRY(experts_settle());
+#endif
     auto n = fill(in, mode);
     if (!n) return std::unexpected(n.error());
     if (mode == Mode::prompt)
@@ -3611,12 +5050,22 @@ Result<void> Core::Impl::run_window(std::span<const WindowIn> in, Mode mode, std
         if (!g) g = ctl->ds_n ? &g_wided[wb] : &g_wide[wb];
         if (g->nodes() == 0) return fail("no graph for a {}-row wide round", kWideBuckets[wb]);
         FP4_TRY(launch(*g));
+        if (rounds_on) {
+            auto& [count, ms] = rounds_by[{1, ctl->ds_n, *n}];
+            ++count, ms += (launch_us + wait_us) / 1e3;
+        }
         collect(in, mode, out);
         last_bucket = kWideBuckets[wb];
         have_logits = true, logit_rows = *n;
         return {};
     }
     const int b = bucket_index(*n);
+    [[maybe_unused]] auto tier_of = [&](int nd) {   // the drafter slots of the round's graph
+        int t = 0;
+        while (t + 1 < kDraftTiers && nd > kDraftTier[t]) ++t;
+        return kDraftTier[t];
+    };
+    const bool staged = st_times.on && !g && mode != Mode::prompt;
     if (!g) {
         const int nd = ctl->ds_n;
         int t = 0;
@@ -3627,9 +5076,26 @@ Result<void> Core::Impl::run_window(std::span<const WindowIn> in, Mode mode, std
                                  : &g_dtier[t][b];
         if (nd > 1 && (t >= draft_tiers || g->nodes() == 0)) return fail("no drafter graph for {} slots in a {}-row window", nd, kBuckets[b]);
     }
-    FP4_TRY(launch(*g));
+#if FP4_FLASH_NEXT
+    if (cpu_pool) cpu_round = cpu_pool->stats(), cpu_pool->start();
+    int tier = 0;   // the drafter slots of the round's graph (below)
+    while (tier + 1 < kDraftTiers && ctl->ds_n > kDraftTier[tier]) ++tier;
+    const auto ran = staged ? stage_round(kBuckets[b], ctl->ds_n < 2 ? ctl->ds_n : kDraftTier[tier], *n) : launch(*g);
+    if (cpu_pool) cpu_pool->stop();
+    FP4_TRY(ran);
+    if (mail_host && std::atomic_ref(mail_host->late).exchange(0)) return fail("the CPU did not compute its experts in time");
+#else
+    FP4_TRY(staged ? stage_round(kBuckets[b], ctl->ds_n < 2 ? ctl->ds_n : tier_of(ctl->ds_n), *n) : launch(*g));
+#endif
+    if (rounds_on && mode == Mode::decode) {
+        auto& [count, ms] = rounds_by[{static_cast<int>(in.size()), ctl->ds_n, *n}];
+        ++count, ms += (launch_us + wait_us) / 1e3;
+    }
     collect(in, mode, out);
     last_bucket = kBuckets[b];
+#if FP4_FLASH_NEXT
+    if (g != &g_debug) FP4_TRY(experts_count(*n, in, out));   // the debug graph writes no routes
+#endif
     if (mode != Mode::prompt) have_logits = true, logit_rows = *n;
     return {};
 }
@@ -3682,6 +5148,9 @@ Result<void> Core::Impl::do_prompt(int s, std::span<const int32_t> tokens, const
 }
 
 Result<void> Core::Impl::job_start(int s, std::span<const int32_t> tokens, int nv4, const MediaPlan* media, int snap) {
+#if FP4_FLASH_NEXT
+    pre_staged.clear();   // of a read that was dropped
+#endif
     if (!chunk_cap) return fail("the core was opened without the prompt chunk path");
     if (s < 0 || s >= opt.slots) return fail("slot {} out of range", s);
     if (job.slot >= 0) return fail("a prompt read (slot {}) is still in progress", job.slot);
@@ -3722,10 +5191,14 @@ Result<void> Core::Impl::job_start(int s, std::span<const int32_t> tokens, int n
     }
     FP4_TRY(map_pages(s, st.pos + n));
     FP4_TRY(flush(s));   // the chunk kernel reads S and hist directly
+#if FP4_FLASH_NEXT
+    FP4_TRY(lend_close());
+#endif
     job.slot = s;
     job.tokens.assign(tokens.begin(), tokens.end());
     job.i = 0, job.part = 0, job.c = 0, job.b = 0;
     job.end = st.pos + n;
+    job.next = std::exchange(next_id[static_cast<size_t>(s)], -1);
     job.w4 = chunk4_graphs > 0 && (nv4 < 0 ? n < k8_min : nv4 > 0);
     // positions whose taps the ring needs: the read's last kDraftReach, and with a snapshot inside the read those
     // the snapshot's position reads back (what a read cut at the point commits; at most kRingTapRows in all)
@@ -3775,7 +5248,7 @@ Result<void> Core::Impl::job_fill_chunk(int cap) {
     // row, or D changes inside it) every row's (t, h, w) comes from the table; else all rows sit at cell + D
     const bool media = !job.spans.empty();
     const bool table = media && media_touches(job.spans, pos0, pos0 + c);
-    cc.nrows = c;
+    cc.nrows = c, cc.n4 = 4 * c;
     cc.tap_off = pos0 - job.ring_base;
     cc.pos3_on = table ? 1 : 0;
     cc.gslot[0] = gdn::Slot{0, c, s, gdn::kInPlace, c, {}};
@@ -3790,6 +5263,9 @@ Result<void> Core::Impl::job_fill_chunk(int cap) {
         const int32_t t = tok[j];
         hist_row[pos0 + j] = t;
         cc.ids[j] = t;
+#if FP4_FLASH_NEXT
+        cc.next[j] = job.i + j + 1 < n ? tok[j + 1] : job.next >= 0 ? job.next : t;
+#endif
         const int32_t p1 = j >= 1 ? tok[j - 1] : st.prev1;
         const int32_t p2 = j >= 2 ? tok[j - 2] : j == 1 ? st.prev1 : st.prev2;
         cc.prow[j] = ple::Row{t, p1, p2, pos0 + j, s};
@@ -3809,6 +5285,18 @@ Result<void> Core::Impl::job_fill_chunk(int cap) {
 
 void Core::Impl::job_end_chunk() {
     SlotState& st = slot[job.slot];
+#if FP4_FLASH_NEXT
+    if (mover && croute_host) {
+        text_store(job.slot, st.pos, job.c, croute_host);
+        if (x_trace && job.c <= 2048) {
+            constexpr size_t P = static_cast<size_t>(kLayers) * kExpertsPerRow;
+            std::vector<uint16_t> r(4 + static_cast<size_t>(job.c) * P);
+            const int32_t at[2] = {job.slot, st.pos};
+            std::memcpy(r.data(), at, 8), std::memcpy(r.data() + 4, croute_host, static_cast<size_t>(job.c) * P * 2);
+            experts_trace(6, job.c, r.data(), r.size() * 2);
+        }
+    }
+#endif
     for (int j = std::max(0, job.c - 2); j < job.c; ++j)
         st.prev2 = st.prev1, st.prev1 = job.tokens[static_cast<size_t>(job.i + j)];   // the real ids (pads), not cc.ids
     st.pos += job.c;
@@ -3854,15 +5342,52 @@ Result<void> Core::Impl::job_run(int parts, int* read, bool* finished) {
         if (parts <= 0 || np == 0) {
             if (job.part != 0) return fail("a prompt chunk is half read");
             if (job.w4 && job.b >= chunk4_graphs) return fail("an NVFP4 prompt chunk of {} rows (prompt_k8_min {})", job.c, k8_min);
-            FP4_TRY(launch(job.w4 ? g_chunk4[job.b] : g_chunk[job.b], kChunkTimeoutMs));
+#if FP4_FLASH_NEXT
+            const auto t0 = Clock::now();
+            FP4_TRY(experts_settle());
+            const auto t1 = Clock::now();
+            if (staged_bucket(job.b)) {
+                const int left = std::min(chunk_cap, n - job.i - job.c);
+                FP4_TRY(run_layers(job.b, job.c, left > 0 && staged_bucket(chunk_bucket_index(left, chunk_cap)) ? left : 0));
+            }
+            else
+#endif
+            FP4_TRY(st_times.on ? stage_chunk(job.b, job.c, 0, kLayers, job.w4) : launch(job.w4 ? g_chunk4[job.b] : g_chunk[job.b], kChunkTimeoutMs));
+#if FP4_FLASH_NEXT
+            const auto t2 = Clock::now();
+            const bool end = job.i + job.c >= n;
+            FP4_TRY(experts_count_chunk(job.c, end ? std::clamp(n / 256, 2, 16) : 0));
+            if (end) x_hurry = 64;
+            const auto t3 = Clock::now();
+#endif
             job_end_chunk();
+#if FP4_FLASH_NEXT
+            if (x_log && staged_bucket(job.b)) {
+                auto ms = [](Clock::time_point a, Clock::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+                const auto t4 = Clock::now();
+                std::fprintf(stderr, "chunk times: %d rows, ms: since the chunk before %.1f, moves landed %.1f, the chunk %.1f (queued in %.1f, layer 1 ended %.1f later), counts and moves%s %.1f, choices kept %.1f\n",
+                             job.c, job.i > job.c && x_chunk_t != Clock::time_point{} ? ms(x_chunk_t, t0) : 0.0, ms(t0, t1), ms(t1, t2), x_queue_ms, x_first_ms, end ? " at the end" : "", ms(t2, t3), ms(t3, t4));
+                x_chunk_t = t4;
+            }
+#endif
         } else {
             for (int done_parts = 0; done_parts < parts && job.part < np; ++done_parts) {
                 if (job.w4 && job.b >= chunk4_graphs) return fail("an NVFP4 prompt chunk of {} rows (prompt_k8_min {})", job.c, k8_min);
-                FP4_TRY(launch(job.w4 ? g_part4[job.b][job.part] : g_part[job.b][job.part], kChunkTimeoutMs));
+#if FP4_FLASH_NEXT
+                FP4_TRY(experts_settle());
+#endif
+                FP4_TRY(st_times.on ? stage_chunk(job.b, job.c, job.part * part_l[job.b], std::min(kLayers, (job.part + 1) * part_l[job.b]), job.w4)
+                                    : launch(job.w4 ? g_part4[job.b][job.part] : g_part[job.b][job.part], kChunkTimeoutMs));
                 ++job.part;
             }
-            if (job.part == np) job_end_chunk();
+            if (job.part == np) {
+#if FP4_FLASH_NEXT
+                // every layer's counts are this chunk's: only chunk graphs write them. Other slots wait for their next round: no waits
+                FP4_TRY(experts_count_chunk(job.c, 0));
+                if (job.i + job.c >= n) x_hurry = 64;
+#endif
+                job_end_chunk();
+            }
         }
     }
     *read = job.i;
@@ -3887,7 +5412,7 @@ Result<void> Core::Impl::do_score(int s, std::span<const int32_t> tokens, std::s
     out->top_id.assign(n * K, 0), out->top_lp.assign(n * K, 0), out->rest.assign(n, 0), out->next_lp.assign(n, 0);
     out->gather_lp.assign(gather.empty() ? 0 : n * K, 0), out->gather_rest.assign(gather.empty() ? 0 : n, 0);
     out->experts.assign(n * E, 0);
-    std::memset(sio.force, 0xFF, kLayers * C * 8 * 4);   // free routing unless given
+    std::memset(sio.force, 0xFF, kLayers * C * kExpertsPerRow * 4);   // free routing unless given
     while (job.i < static_cast<int>(n)) {
         if (auto e = job_fill_chunk(chunk_cap); !e) {
             job.slot = -1;
@@ -3944,7 +5469,7 @@ Result<void> Core::Impl::do_snapshot_save(int s, int e) {
     if (job.slot == s && job.part != 0) return fail("slot {} is in the middle of a prompt chunk", s);
     FP4_TRY(flush(s));
     const SlotState& st = slot[s];
-    FP4_TRY(snap_copy(s, e, gdn_state + static_cast<size_t>(s) * 30 * gdn::kStateFloats,
+    FP4_TRY(snap_copy(s, e, gdn_state + static_cast<size_t>(s) * kGdnLayers * gdn::kStateFloats,
                       tail + static_cast<size_t>(s) * qsa::kTailFloats));
     snap_info[static_cast<size_t>(e)] = SnapshotInfo{true, st.pos, st.prev1, st.prev2, st.delta, st.media_end};
     return {};
@@ -3959,7 +5484,7 @@ Result<void> Core::Impl::do_snapshot_save_staged(int s, int e) {
     if (e < 0 || e >= opt.snapshots) return fail("snapshot entry {} out of range", e);
     if (!staged.valid || staged.slot != s || slot[s].pos != staged.end || job.slot >= 0)
         return fail("slot {} has no snapshot taken inside its last read", s);
-    FP4_TRY(snap_copy(s, e, stage_snap, stage_snap + static_cast<size_t>(30) * gdn::kStateFloats));
+    FP4_TRY(snap_copy(s, e, stage_snap, stage_snap + static_cast<size_t>(kGdnLayers) * gdn::kStateFloats));
     const Staged& g = staged;
     snap_info[static_cast<size_t>(e)] = SnapshotInfo{true, g.pos, g.prev1, g.prev2, g.delta, g.media_end};
     staged.valid = false;
@@ -3970,7 +5495,7 @@ Result<void> Core::Impl::do_snapshot_save_staged(int s, int e) {
 Result<void> Core::Impl::snap_copy(int s, int e, const float* gdn_src, const float* tail_src) {
     cudaStream_t cs = stream.get();
     uint8_t* dst = snap_pool + static_cast<size_t>(e) * snap_bytes;
-    FP4_CUDA(cudaMemcpyAsync(dst, gdn_src, 30 * gdn::kStateBytes, cudaMemcpyDefault, cs));
+    FP4_CUDA(cudaMemcpyAsync(dst, gdn_src, kGdnLayers * gdn::kStateBytes, cudaMemcpyDefault, cs));
     FP4_CUDA(cudaMemcpyAsync(dst + snap_off_tail, tail_src, qsa::kTailFloats * 4, cudaMemcpyDefault, cs));
     FP4_CUDA(cudaMemcpyAsync(dst + snap_off_ple, ring + static_cast<size_t>(s) * ring_rows * kW,
                              static_cast<size_t>(ring_rows) * kW * 4, cudaMemcpyDefault, cs));
@@ -3996,12 +5521,22 @@ Result<void> Core::Impl::do_resume(int s, int e, std::span<const int32_t> histor
         if (pages[static_cast<size_t>(i)] < 0 || pages[static_cast<size_t>(i)] >= kv_pages ||
             page_ref[static_cast<size_t>(pages[static_cast<size_t>(i)])] <= 0)
             return fail("resume: page {} is not in use", pages[static_cast<size_t>(i)]);
+#if FP4_FLASH_NEXT
+    if (mover && static_cast<size_t>(s) < x_text.size()) {   // the choices of the common beginning are still those of this text
+        constexpr size_t P = static_cast<size_t>(kLayers) * kExpertsPerRow;
+        const int32_t* h = history_host + static_cast<size_t>(s) * opt.max_context;
+        std::vector<uint16_t>& t = x_text[static_cast<size_t>(s)];
+        const size_t n = std::min(static_cast<size_t>(si.pos), t.size() / P);   // the tokens' row and these are written together, a reset leaves both
+        t.resize(static_cast<size_t>(std::mismatch(h, h + n, history.begin()).first - h) * P);
+        t.resize(static_cast<size_t>(si.pos) * P, 0xFFFF);
+    }
+#endif
     FP4_TRY(do_reset(s));
     extra_add(s, history.subspan(0, static_cast<size_t>(si.pos)));
     SlotState& st = slot[s];
     cudaStream_t cs = stream.get();
     const uint8_t* src = snap_pool + static_cast<size_t>(e) * snap_bytes;
-    FP4_CUDA(cudaMemcpyAsync(gdn_state + static_cast<size_t>(s) * 30 * gdn::kStateFloats, src, 30 * gdn::kStateBytes,
+    FP4_CUDA(cudaMemcpyAsync(gdn_state + static_cast<size_t>(s) * kGdnLayers * gdn::kStateFloats, src, kGdnLayers * gdn::kStateBytes,
                              cudaMemcpyDefault, cs));
     FP4_CUDA(cudaMemcpyAsync(tail + static_cast<size_t>(s) * qsa::kTailFloats, src + snap_off_tail, qsa::kTailFloats * 4,
                              cudaMemcpyDefault, cs));
@@ -4128,12 +5663,18 @@ void Core::Impl::read_row(int row, StepResult* out) const {
 
 Result<void> Core::Impl::do_reset(int s) {
     if (s < 0 || s >= opt.slots) return fail("slot {} out of range", s);
+#if FP4_FLASH_NEXT
+    experts_log();
+#else
+    stage_log();
+#endif
+    round_log();
     if (job.slot == s) job.slot = -1;   // a read in progress is dropped with the slot's content
     if (staged.slot == s) staged.valid = false;
     SlotState& st = slot[s];
     for (int p : st.pages) release_page(p);
     st = SlotState{};
-    FP4_CUDA(cudaMemsetAsync(gdn_state + static_cast<size_t>(s) * 30 * gdn::kStateFloats, 0, 30 * gdn::kStateBytes,
+    FP4_CUDA(cudaMemsetAsync(gdn_state + static_cast<size_t>(s) * kGdnLayers * gdn::kStateFloats, 0, kGdnLayers * gdn::kStateBytes,
                              stream.get()));
     if (drafter) FP4_CUDA(kern::draft_rings_clear(rings, s, stream.get()));
     if (dmodel.extra) extra_host[static_cast<size_t>(rings.count) * kern::kDraftExtra + s] = 0;
@@ -4229,7 +5770,7 @@ Result<void> Core::Impl::do_fingerprint(int s, Fingerprint* out) {
     const SlotState& st = slot[s];
     cudaStream_t cs = stream.get();
     FP4_CUDA(cudaMemsetAsync(hash_acc, 0, 64, cs));
-    FP4_CUDA(hash_add(gdn_state + static_cast<size_t>(s) * 30 * gdn::kStateFloats, 30 * gdn::kStateFloats, 0, hash_acc + 0, cs));
+    FP4_CUDA(hash_add(gdn_state + static_cast<size_t>(s) * kGdnLayers * gdn::kStateFloats, kGdnLayers * gdn::kStateFloats, 0, hash_acc + 0, cs));
     // TAIL: only the entries of the open group's committed positions 4 floor(pos/4) .. pos-1 mean anything
     for (int l = 0; l < qsa::kLayers; ++l)
         for (int p = st.pos & ~3; p < st.pos; ++p)
@@ -4277,6 +5818,30 @@ Result<void> Core::Impl::do_fingerprint(int s, Fingerprint* out) {
 Core::Core(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
 Core::~Core() {
     if (impl_ && impl_->stream.get()) cudaStreamSynchronize(impl_->stream.get());
+    if (impl_) impl_->round_log();
+#if FP4_FLASH_NEXT
+    if (impl_ && impl_->mover) {   // copies in flight end before their memory goes
+        Impl& m = *impl_;
+        for (gpu::Stream* s : {&m.x_in, &m.x_out})
+            if (s->get()) cudaStreamSynchronize(s->get());
+        for (cudaEvent_t e : {m.x_in_done, m.x_out_done})
+            if (e) cudaEventDestroy(e);
+        m.experts_log();
+        if (m.ev_pre) cudaEventDestroy(m.ev_pre);
+        for (auto* set : {&m.ev_staged, &m.ev_layer})
+            for (cudaEvent_t e : *set)
+                if (e) cudaEventDestroy(e);
+        if (m.staged_n)
+            std::fprintf(stderr, "experts: %llu copied ahead for prompt chunks, %.1f %% of them used; %llu reads of others from RAM\n",
+                         static_cast<unsigned long long>(m.staged_n), 100.0 * static_cast<double>(m.staged_used) / static_cast<double>(m.staged_n),
+                         static_cast<unsigned long long>(m.unstaged_reads));
+        if (const double all = static_cast<double>(m.mover->hits() + m.mover->misses()); all > 0)
+            std::fprintf(stderr, "experts: %.1f %% of the choices were on the card, %llu pairs moved\n", 100.0 * static_cast<double>(m.mover->hits()) / all,
+                         static_cast<unsigned long long>(m.mover->moved()));
+        m.experts_save();
+        if (m.x_trace) std::fclose(m.x_trace), m.x_trace = nullptr;
+    }
+#endif
     if (impl_ && impl_->copy_stream.get()) {   // host tier: copies in flight end before their memory goes
         cudaStreamSynchronize(impl_->copy_stream.get());
         for (auto& f : impl_->host_fences) cudaEventDestroy(f.second);
@@ -4347,7 +5912,12 @@ int Core::pin_launch_thread() {
 }
 
 int Core::slots() const { return impl_->opt.slots; }
-bool Core::has_drafter() const { return impl_->drafter; }
+bool Core::has_drafter() const { return impl_->drafter || impl_->mtp > 0; }
+int Core::draft_count() const { return impl_->mtp > 0 ? impl_->mtp : kDraftCount; }
+bool Core::draft_alternatives() const { return impl_->drafter && !FP4_FLASH_NEXT; }   // (rounds with leaves were never tried with experts in RAM)
+void Core::next_token(int slot, int32_t id) {
+    if (slot >= 0 && slot < static_cast<int>(impl_->next_id.size())) impl_->next_id[static_cast<size_t>(slot)] = id >= 0 && id < kVocab ? id : -1;
+}
 int Core::prompt_chunk() const { return impl_->chunk_cap; }
 
 bool Core::hess_dump(std::string* error) {
@@ -4507,7 +6077,14 @@ unsigned stage2_from_env() {
 }
 
 unsigned serve_stage2() {
+#if FP4_SM80
+    // The CMP 170HX reads its memory four to five times as fast as the Spark: there the savings cost more time than the bytes
+    // they save (tools/compare.py, 2026-12-20: without them 9 % faster writing, 35 % faster reading, and closer to the
+    // checkpoint). Its server runs the checkpoint as it is; NIBBLER_STAGE2 still chooses any groups.
+    unsigned m = 0;
+#else
     unsigned m = kStageServe;
+#endif
     if (const char* e = std::getenv("NIBBLER_KV8"); e && *e) m = e[0] == '0' ? m & ~kStageKv8 : m | kStageKv8;
     return m;
 }
@@ -4692,7 +6269,13 @@ int Core::last_experts(std::string* error) const {
 
 const int32_t* Core::expert_stats() const { return impl_->xstat_host; }
 
-const uint8_t* Core::routes() const { return impl_->route_host; }
+const uint8_t* Core::routes() const {
+#if FP4_FLASH_NEXT
+    return nullptr;   // 512 experts a layer, the view stores bytes: off
+#else
+    return impl_->route_host;
+#endif
+}
 
 bool Core::read_logits(float* dst, std::string* error) const { return read_logits_row(0, dst, error); }
 
@@ -4714,8 +6297,8 @@ bool Core::save_state(int slot, std::string* error) {
     if (auto f = m.flush(slot); !f) return fail_out(f.error(), error);
     const Impl::SlotState& st = m.slot[slot];
     cudaStream_t s = m.stream.get();
-    const size_t gs = static_cast<size_t>(slot) * 30 * gdn::kStateFloats, ts = static_cast<size_t>(slot) * qsa::kTailFloats;
-    auto r = gpu::check(cudaMemcpyAsync(m.snap_gdn + gs, m.gdn_state + gs, 30 * gdn::kStateBytes, cudaMemcpyDeviceToDevice, s),
+    const size_t gs = static_cast<size_t>(slot) * kGdnLayers * gdn::kStateFloats, ts = static_cast<size_t>(slot) * qsa::kTailFloats;
+    auto r = gpu::check(cudaMemcpyAsync(m.snap_gdn + gs, m.gdn_state + gs, kGdnLayers * gdn::kStateBytes, cudaMemcpyDeviceToDevice, s),
                         "saving the state");
     if (r) r = gpu::check(cudaMemcpyAsync(m.snap_tail + ts, m.tail + ts, qsa::kTailFloats * 4, cudaMemcpyDeviceToDevice, s),
                           "saving the TAIL");
@@ -4731,8 +6314,8 @@ bool Core::restore_state(int slot, std::string* error) {
     if (slot < 0 || slot >= m.opt.slots || !m.saved[slot].valid) return fail_out(Error{"no saved state for this slot"}, error);
     Impl::SlotState& st = m.slot[slot];
     cudaStream_t s = m.stream.get();
-    const size_t gs = static_cast<size_t>(slot) * 30 * gdn::kStateFloats, ts = static_cast<size_t>(slot) * qsa::kTailFloats;
-    auto r = gpu::check(cudaMemcpyAsync(m.gdn_state + gs, m.snap_gdn + gs, 30 * gdn::kStateBytes, cudaMemcpyDeviceToDevice, s),
+    const size_t gs = static_cast<size_t>(slot) * kGdnLayers * gdn::kStateFloats, ts = static_cast<size_t>(slot) * qsa::kTailFloats;
+    auto r = gpu::check(cudaMemcpyAsync(m.gdn_state + gs, m.snap_gdn + gs, kGdnLayers * gdn::kStateBytes, cudaMemcpyDeviceToDevice, s),
                         "restoring the state");
     if (r) r = gpu::check(cudaMemcpyAsync(m.tail + ts, m.snap_tail + ts, qsa::kTailFloats * 4, cudaMemcpyDeviceToDevice, s),
                           "restoring the TAIL");
@@ -4800,7 +6383,7 @@ bool Core::draft_lattice(int s, int32_t* cand, float* lattice, std::string* erro
 bool Core::step_debug(int slot, int token, const int* force, StepResult* out, DebugResult* dbg, std::string* error) {
     Impl& m = *impl_;
     if (!m.opt.debug) return fail_out(Error{"the core was opened without debug"}, error);
-    for (int i = 0; i < kLayers * 8; ++i) m.force_host[i] = force ? force[i] : -1;
+    for (int i = 0; i < kLayers * kExpertsPerRow; ++i) m.force_host[i] = force ? force[i] : -1;
     const int32_t t = token;
     const WindowIn wi{slot, std::span<const int32_t>(&t, 1)};
     WindowOut wo[1];
@@ -4808,9 +6391,9 @@ bool Core::step_debug(int slot, int token, const int* force, StepResult* out, De
     if (out) m.read_row(0, out);
     if (!dbg) return true;
     std::vector<float> R(static_cast<size_t>(kLayers) * kW), Y(static_cast<size_t>(kLayers) * kH), wa(kLayers * 4),
-        wm(kLayers * 4), idx(kLayers * 8);
+        wm(kLayers * 4), idx(kLayers * kExpertsPerRow);
     dbg->streams.assign(41ull * kW, 0.f);
-    dbg->weights.assign(kLayers * 8, 0.f);
+    dbg->weights.assign(kLayers * kExpertsPerRow, 0.f);
     dbg->h.assign(kH, 0.f);
     auto get = [&](void* dst, const void* src, size_t bytes) {
         return cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToHost, m.stream.get());
@@ -4833,7 +6416,7 @@ bool Core::step_debug(int slot, int token, const int* force, StepResult* out, De
                 const size_t i = static_cast<size_t>(c) * kH + d;
                 dbg->streams[(l + 1ull) * kW + i] = std::fmaf(wm[4 * l + c], Y[static_cast<size_t>(l) * kH + d], R[static_cast<size_t>(l) * kW + i]);
             }
-    dbg->experts.resize(kLayers * 8);
+    dbg->experts.resize(kLayers * kExpertsPerRow);
     std::memcpy(dbg->experts.data(), idx.data(), idx.size() * 4);
     dbg->inject.resize(kLayers * 8);
     for (int l = 0; l < kLayers; ++l)

@@ -238,8 +238,13 @@ inline void run_graph_once(const std::function<void(cudaStream_t)>& record) {
 // done[w] (0x40000000 = kRowsDone after the last) and sleeps `ns`, so that a gated product behind it (PDL) has to wait
 // for its rows. Triggers its dependents at the start, as the scan does.
 __global__ void gate_writer_kernel(const uint16_t* src, uint16_t* dst, int K, int rows, unsigned* done, int ns) {
+#if FP4_SM80
+    asm volatile("" ::: "memory");
+    asm volatile("" ::: "memory");
+#else
     asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
     asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
     const int w = blockIdx.x, cols = K / gridDim.x;
     for (int r0 = 0; r0 < rows; r0 += 8) {
         const int nr = rows - r0 < 8 ? rows - r0 : 8;

@@ -232,6 +232,9 @@ cudaError_t score_select(const ScoreArgs& a, cudaStream_t s) {
     if (!a.logits || a.vocab < kScoreK || a.vocab > kMaxVocab || a.ncap < 1 || !a.top_id || !a.top_lp || !a.rest ||
         !a.next_lp)
         return cudaErrorInvalidValue;
+#if FP4_SM80
+    static_assert(sizeof(Smem) <= 160 * 1024, "compute capability 8.0: the most shared memory of a CTA");
+#endif
     static bool attr = false;
     if (!attr) {
         const cudaError_t e = cudaFuncSetAttribute(score_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, sizeof(Smem));

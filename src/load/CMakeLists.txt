@@ -13,6 +13,8 @@ add_library(fp4_load STATIC
     loader.h
     reader.h
     convert.h
+    mtp.cpp
+    mtp.h
     fragment.h
 )
 target_link_libraries(fp4_load PUBLIC fp4_gpu fp4_model)

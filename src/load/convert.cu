@@ -3,6 +3,7 @@
 // the whole GPU. Reads come from pinned mapped memory, writes go to the device block or to mapped memory.
 #include "src/load/convert.h"
 #include "src/load/fragment.h"
+#include "src/model/dims.h"
 
 namespace fp4::load {
 
@@ -11,7 +12,8 @@ namespace {
 constexpr int kThreads = 256;
 constexpr int kBlocks = 96;   // 2 CTAs per SM: plenty for a copy that is bound by the pinned read
 
-// As stored: the widest access both addresses allow (they are 4-aligned; co-aligned to 16 for most tensors).
+// As stored: the widest access both addresses allow (4-aligned and co-aligned to 16 for most tensors; 2-aligned where a
+// checkpoint has a 2-byte tensor in front of others).
 template <class V>
 __device__ void copy_words(uint8_t* dst, const uint8_t* src, uint32_t bytes, uint32_t tid, uint32_t nthreads) {
     const uint32_t n = bytes / sizeof(V);
@@ -22,7 +24,9 @@ __device__ void copy_words(uint8_t* dst, const uint8_t* src, uint32_t bytes, uin
 
 __device__ void copy_piece(uint8_t* dst, const uint8_t* src, uint32_t bytes, uint32_t tid, uint32_t nthreads) {
     const uintptr_t a = reinterpret_cast<uintptr_t>(dst), b = reinterpret_cast<uintptr_t>(src);
-    if (((a ^ b) & 15) == 0) {
+    if ((a | b | bytes) & 3) {
+        copy_words<uint16_t>(dst, src, bytes, tid, nthreads);
+    } else if (((a ^ b) & 15) == 0) {
         // head up to 16-byte alignment, body in 16-byte words, tail
         const uint32_t head = static_cast<uint32_t>((16 - (a & 15)) & 15) < bytes ? static_cast<uint32_t>((16 - (a & 15)) & 15) : bytes;
         copy_words<uint32_t>(dst, src, head, tid, nthreads);
@@ -52,12 +56,19 @@ __global__ void __launch_bounds__(kThreads) convert_kernel(const GpuPiece* __res
             continue;
         }
         const uint32_t K = pc.cols, words = pc.bytes / 4;
-        if (pc.layout == kFp4Codes) {
+#if FP4_FLASH_NEXT
+        const uint32_t half = pc.layout >> kHalfShift, kind = pc.layout & ((1u << kHalfShift) - 1);
+        auto place = [half](uint32_t r) { return half ? 16 * (r >> 3) + (r & 7) + 8 * (half - 1) : r; };
+#else
+        const uint32_t kind = pc.layout;
+        auto place = [](uint32_t r) { return r; };
+#endif
+        if (kind == kFp4Codes) {
             const uint32_t row_bytes = K / 2;
             for (uint32_t w = tid; w < words; w += nthreads) {
                 const uint32_t v = reinterpret_cast<const uint32_t*>(src)[w];
                 const uint64_t b = pc.tofs + 4ull * w;
-                const uint32_t row = static_cast<uint32_t>(b / row_bytes), cb = static_cast<uint32_t>(b % row_bytes);
+                const uint32_t row = place(static_cast<uint32_t>(b / row_bytes)), cb = static_cast<uint32_t>(b % row_bytes);
                 *reinterpret_cast<uint32_t*>(dst + frag_code_word(row, cb, K)) = v;
             }
         } else {   // kFp4Scales: one word = the 4 block scales of one row and one step
@@ -65,7 +76,7 @@ __global__ void __launch_bounds__(kThreads) convert_kernel(const GpuPiece* __res
             for (uint32_t w = tid; w < words; w += nthreads) {
                 const uint32_t v = reinterpret_cast<const uint32_t*>(src)[w];
                 const uint64_t b = pc.tofs + 4ull * w;
-                const uint32_t row = static_cast<uint32_t>(b / row_bytes), blk = static_cast<uint32_t>(b % row_bytes);
+                const uint32_t row = place(static_cast<uint32_t>(b / row_bytes)), blk = static_cast<uint32_t>(b % row_bytes);
                 // blocks 0 and 2 of the step go to entry lo = 0, blocks 1 and 3 to lo = 1 (fragment.h)
                 *reinterpret_cast<uint16_t*>(dst + frag_scale_byte(row, blk, K)) =
                     static_cast<uint16_t>((v & 0xFF) | ((v >> 8) & 0xFF00));

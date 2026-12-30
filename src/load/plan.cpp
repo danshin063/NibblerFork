@@ -1,6 +1,7 @@
 // plan.cpp - where every tensor goes (design A9) and how the files are read: regions, read blocks, pieces.
 // Placement rules, in order:
-//   model.visual.*, mtp.*                         skipped (design 16: no vision, no MTP)
+//   model.visual.*                                skipped (design 16: no vision)
+//   mtp.*                                         skipped; LoadOptions::mtp: on the device as stored, but the experts (mtp.h)
 //   embed_tokens                                  mapped host (one row per token)
 //   ngram_embedding.shard_k                       mapped host, joined in numeric shard order (S05 4.6 T1)
 //   layers.L.mlp.experts.E.{gate,up,down}_proj.*  device: codes and scales in fragment order, scalars gathered
@@ -12,7 +13,9 @@
 #include <charconv>
 #include <format>
 
+#include "src/load/fragment.h"
 #include "src/load/loader.h"
+#include "src/load/mtp.h"
 
 namespace fp4::load {
 
@@ -119,14 +122,28 @@ Result<LoadPlan> make_plan(const LoadOptions& options) {
 
     const model::TextConfig& c = p.config;
     const int64_t H = c.hidden, I = c.moe_intermediate, E = c.experts, L = c.layers;
-    if (H % 256 || I % 256 || H <= 0 || I <= 0 || E <= 0 || L <= 0)
-        return fail("config: hidden {} and moe_intermediate {} must be multiples of 256", H, I);
+    if (H % 64 || I % 64 || H <= 0 || I <= 0 || E <= 0 || L <= 0)
+        return fail("config: hidden {} and moe_intermediate {} must be multiples of 64", H, I);
     const uint64_t code_bytes = static_cast<uint64_t>(3 * I * H / 2);     // gate + up + down codes of one expert
-    const uint64_t scale_bytes = static_cast<uint64_t>(3 * I * H / 16);
+    const uint64_t gate_scales = frag_scale_bytes(I, static_cast<uint32_t>(H)), down_scales = frag_scale_bytes(H, static_cast<uint32_t>(I));
+    const uint64_t scale_bytes = 2 * gate_scales + down_scales;
 
+    p.mtp = options.mtp && mtp_present(p.main, c, &p.mtp_why);
     const uint32_t dense = add_region(p, "weights: dense (BF16 as stored)", Where::device, 0);
-    p.expert_codes = add_region(p, "weights: expert codes (fragment order)", Where::device, L * E * code_bytes);
-    p.expert_scales = add_region(p, "weights: expert scales (K3 order)", Where::device, L * E * scale_bytes);
+    const bool blocks = options.expert_blocks;
+    const uint64_t gu_codes = static_cast<uint64_t>(I * H), dn_codes = static_cast<uint64_t>(I * H / 2);   // of one expert's block
+    if (blocks) {
+        const uint64_t n = static_cast<uint64_t>((L + (p.mtp ? 1 : 0)) * E);   // the MTP block's behind the model's; the caller fills them
+        if (!options.spot.empty() && options.spot.size() != n) return fail("{} expert places for {} experts", options.spot.size(), n);
+        p.expert_block_bytes = gu_codes + 2 * gate_scales + dn_codes + down_scales;
+        const bool placed = !options.spot.empty();
+        p.expert_card = add_region(p, "weights: experts on the card", Where::device, (placed ? options.card_blocks : n) * p.expert_block_bytes);
+        if (placed && options.ram_blocks)
+            p.expert_ram = add_region(p, "host: experts in RAM", Where::mapped, options.ram_blocks * p.expert_block_bytes);
+    } else {
+        p.expert_codes = add_region(p, "weights: expert codes (fragment order)", Where::device, L * E * code_bytes);
+        p.expert_scales = add_region(p, "weights: expert scales (K3 order)", Where::device, L * E * scale_bytes);
+    }
     p.expert_scale2 = add_region(p, "weights: expert weight_scale_2", Where::device, L * E * 3 * 4);
     p.expert_input_scale = add_region(p, "weights: expert input_scale", Where::device, L * E * 3 * 4);
     const uint32_t drafter = with_drafter ? add_region(p, "drafter: weights (BF16 as stored)", Where::device, 0) : 0;
@@ -144,9 +161,9 @@ Result<LoadPlan> make_plan(const LoadOptions& options) {
     for (size_t i = 0; i < p.main.tensors().size(); ++i) {
         const model::TensorInfo& t = p.main.tensors()[i];
         Placed& pl = p.main_placed[i];
-        if (t.offset % 4 || t.bytes % 4) return fail("tensor {} is not 4-byte aligned in its file", t.name);
         const std::string_view n = t.name;
-        if (n.starts_with("model.visual.") || n.starts_with("mtp.")) continue;
+        if (n.starts_with("model.visual.") || (n.starts_with("mtp.") && (!p.mtp || n.starts_with("mtp.layers.0.mlp.experts.")))) continue;
+        if (t.offset % 2 || t.bytes % 2) return fail("tensor {} is not 2-byte aligned in its file", t.name);
         int layer, expert, proj, kind;
         if (n == "model.language_model.embed_tokens.weight") {
             if (!is_shape(t, model::DType::bf16, {c.vocab, H})) return fail("{} is {} {}", n, model::dtype_name(t.dtype), t.shape_text());
@@ -162,6 +179,7 @@ Result<LoadPlan> make_plan(const LoadOptions& options) {
             pl = {p.ngram_region, static_cast<uint64_t>(k) * t.bytes, tw, Layout::as_stored, 0};
             ++shards;
         } else if (parse_expert(n, layer, expert, proj, kind)) {
+            if (t.offset % 4 || t.bytes % 4) return fail("tensor {} is not 4-byte aligned in its file", t.name);   // converted in words
             if (layer < 0 || layer >= L || expert < 0 || expert >= E) return fail("expert tensor out of range: {}", n);
             const int64_t R = proj == 2 ? H : I, K = proj == 2 ? I : H;   // rows (outputs), cols (inputs)
             const uint64_t e = static_cast<uint64_t>(layer * E + expert);
@@ -172,10 +190,21 @@ Result<LoadPlan> make_plan(const LoadOptions& options) {
                 pl = {p.expert_codes, e * code_bytes + mat / 2, Where::device, Layout::fp4_codes, static_cast<uint32_t>(K)};
             } else if (kind == 1) {
                 ok = is_shape(t, model::DType::f8_e4m3, {R, K / 16});
-                pl = {p.expert_scales, e * scale_bytes + mat / 16, Where::device, Layout::fp4_scales, static_cast<uint32_t>(K)};
+                pl = {p.expert_scales, e * scale_bytes + static_cast<uint64_t>(proj) * gate_scales, Where::device, Layout::fp4_scales, static_cast<uint32_t>(K)};
             } else {
                 ok = t.dtype == model::DType::f32 && t.ndim == 0;
                 pl = {kind == 2 ? p.expert_scale2 : p.expert_input_scale, (e * 3 + proj) * 4, Where::device, Layout::as_stored, 0};
+            }
+            if (blocks && kind < 2) {
+                const LoadOptions::Spot s = options.spot.empty() ? LoadOptions::Spot{true, static_cast<uint32_t>(e)} : options.spot[e];
+                if (s.block >= (s.card ? (options.spot.empty() ? static_cast<uint32_t>(L * E) : options.card_blocks) : options.ram_blocks))
+                    return fail("expert {} has no block", e);
+                const uint64_t at = s.block * p.expert_block_bytes;
+                pl.region = s.card ? p.expert_card : p.expert_ram;
+                pl.where = s.card ? Where::device : Where::mapped;
+                if (kind == 0) pl.offset = at + (proj == 2 ? gu_codes + 2 * gate_scales : 0);
+                else pl.offset = at + gu_codes + (proj == 2 ? 2 * gate_scales + dn_codes : 0);
+                if (proj < 2) pl.layout = kind == 0 ? (proj == 0 ? Layout::fp4_codes_gate : Layout::fp4_codes_up) : (proj == 0 ? Layout::fp4_scales_gate : Layout::fp4_scales_up);
             }
             if (!ok) return fail("{} is {} {}", n, model::dtype_name(t.dtype), t.shape_text());
             uint8_t& f = filled[(e * 3 + proj) * 4 + kind];

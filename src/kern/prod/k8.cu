@@ -219,7 +219,9 @@ struct Tile8G : Tile8 {
     __device__ void gate_exit() const { gate.exit(); }
 };
 
+#if !FP4_SM80
 constexpr int kSMs = 48;
+#endif
 
 template <int C, int WM, int WN, int MI, int NI, int ST>
 cudaError_t tiles8(const K8Matrix& m, const uint16_t* x, int ldx, float* y, int ldy, int ncap, const int* n_live,
@@ -233,7 +235,11 @@ cudaError_t tiles8(const K8Matrix& m, const uint16_t* x, int ldx, float* y, int 
         Tile8G q{p, {gate->done, gate->nwords, gate->exits}};
         return tilecore::launch<G>(q, m.K, mt * ntn, st, pdl);
     }
+#if FP4_SM80
+    return tilecore::launch<G>(p, m.K, std::min(mt * ntn, gpu::sm_count()), st, pdl);
+#else
     return tilecore::launch<G>(p, m.K, std::min(mt * ntn, kSMs), st, pdl);
+#endif
 }
 
 // Shapes as prod.cu's ProdTileLaunch: 1 = 64 x 128 (2 x 4 warps, 4 stages), 2 = 128 x 64, 3 = 128 x 128 (2 x 4 warps
@@ -333,7 +339,11 @@ cudaError_t tiles8a8(const K8Matrix& m, const int8_t* q, int ldq, const float* x
         GatedA8<Tile8A8> g{p, {gate->done, gate->nwords, gate->exits}};
         return tilecore::launch<G>(g, m.K, mt * ntn, st, pdl);
     }
+#if FP4_SM80
+    return tilecore::launch<G>(p, m.K, std::min(mt * ntn, gpu::sm_count()), st, pdl);
+#else
     return tilecore::launch<G>(p, m.K, std::min(mt * ntn, kSMs), st, pdl);
+#endif
 }
 
 template <int C, int WM, int WN, int MI, int NI, int ST, int U = 1>
@@ -348,7 +358,11 @@ cudaError_t tiles8g(const K8Matrix& m, const int8_t* q, int ldq, const float* xs
         GatedA8<Tile8Grp> g{p, {gate->done, gate->nwords, gate->exits}};
         return tilecore::launch<G>(g, m.K, mt * ntn, st, pdl);
     }
+#if FP4_SM80
+    return tilecore::launch<G>(p, m.K, std::min(mt * ntn, gpu::sm_count()), st, pdl);
+#else
     return tilecore::launch<G>(p, m.K, std::min(mt * ntn, kSMs), st, pdl);
+#endif
 }
 
 // Shapes of the group tiles (as tiles8a8's 1-5; 128-row tiles need C <= 4: the pairwise tree keeps log2(C) partial
@@ -625,7 +639,7 @@ __global__ void __launch_bounds__(256) quantize_kernel(const uint16_t* src, int 
 int prod8_chains(int M, int K) {
     const int steps = K / 64, tiles = M / 16;
     int c = 2;
-    while (c < 8 && tiles * c < 256 && steps % (2 * c) == 0 && steps / (2 * c) >= 2) c *= 2;
+    while (c < 8 && tiles * c < 256 && steps % (2 * c) == 0 && steps / (2 * c) % 2 == 0) c *= 2;   // (valid(): K = 2560 stops at 4)
     return c;
 }
 
@@ -670,7 +684,11 @@ int prod8_default_shape(const K8Matrix& m, int ncap) { return m.M >= 2048 && m.c
 cudaError_t prod8_expand(const K8Matrix& m, uint16_t* w16, cudaStream_t stream, bool pdl) {
     if (!valid(m) || !w16) return cudaErrorInvalidValue;
     const size_t units = static_cast<size_t>(m.M) * m.K / 16;
+#if FP4_SM80
+    const int grid = static_cast<int>(std::min<size_t>((units + 255) / 256, gpu::sm_count() * 8));
+#else
     const int grid = static_cast<int>(std::min<size_t>((units + 255) / 256, kSMs * 8));
+#endif
     return prodcore::launch(expand_kernel, grid, 256, 0, stream, pdl, m.w, m.M, m.K, w16);
 }
 

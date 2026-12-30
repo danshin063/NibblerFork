@@ -506,6 +506,7 @@ __global__ void __launch_bounds__(32 * kRsWarps) rescore_kernel(const uint8_t* p
     const int lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
     const int* row_ids = ids + size_t(j) * ldi;
     const int q0 = blockIdx.y * kRsWarps + (threadIdx.x >> 5);
+#if !FP4_SM80
     // every row this warp will rescore into L2 first (2 KB per plane): the chains below then wait for L2, not DRAM
     for (int q = q0; 16 * q < c; q += kRsY * kRsWarps)
         if (lane < 16 && 16 * q + lane < c) {
@@ -513,6 +514,7 @@ __global__ void __launch_bounds__(32 * kRsWarps) rescore_kernel(const uint8_t* p
             asm volatile("cp.async.bulk.prefetch.L2.global [%0], 2048;" ::"l"(r) : "memory");
             asm volatile("cp.async.bulk.prefetch.L2.global [%0], 2048;" ::"l"(r + kLoOff) : "memory");
         }
+#endif
     for (int q = q0; 16 * q < c; q += kRsY * kRsWarps) {
         const int ia = 16 * q + g, ib = ia + 8;
         const int va = ia < c ? row_ids[ia] : 0, vb = ib < c ? row_ids[ib] : 0;
@@ -609,15 +611,21 @@ __global__ void __launch_bounds__(512) convert_kernel(uint8_t* head, float2* tab
 
 template <class Kn, class... A>
 cudaError_t go(Kn kernel, dim3 grid, int block, cudaStream_t st, bool pdl, A... args) {
+#if !FP4_SM80
     cudaLaunchAttribute attr[1];
     attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
     attr[0].val.programmaticStreamSerializationAllowed = 1;
+#endif
     cudaLaunchConfig_t cfg{};
     cfg.gridDim = grid;
     cfg.blockDim = dim3(block);
     cfg.stream = st;
+#if FP4_SM80
+    (void)pdl;   // no programmatic dependent launch on 8.0 (src/gpu/sm80.cuh)
+#else
     cfg.attrs = pdl ? attr : nullptr;
     cfg.numAttrs = pdl ? 1 : 0;
+#endif
     return cudaLaunchKernelEx(&cfg, kernel, args...);
 }
 

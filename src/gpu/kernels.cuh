@@ -13,10 +13,17 @@
 namespace fp4::gpu {
 
 // Waits until the previous kernel in the stream has finished and its writes are visible.
+#if FP4_SM80
+__device__ __forceinline__ void pdl_wait() { asm volatile("" ::: "memory"); }
+
+// Lets the next kernel in the stream start its blocks (they still wait in their own pdl_wait()).
+__device__ __forceinline__ void pdl_trigger() { asm volatile("" ::: "memory"); }
+#else
 __device__ __forceinline__ void pdl_wait() { asm volatile("griddepcontrol.wait;" ::: "memory"); }
 
 // Lets the next kernel in the stream start its blocks (they still wait in their own pdl_wait()).
 __device__ __forceinline__ void pdl_trigger() { asm volatile("griddepcontrol.launch_dependents;" ::: "memory"); }
+#endif
 
 // Nanoseconds of the GPU's global timer (the same clock for every SM).
 __device__ __forceinline__ uint64_t globaltimer_ns() {
@@ -36,16 +43,22 @@ __device__ __forceinline__ void signal_done(uint32_t* word, uint32_t seq) {
 // start while the previous kernel is still running (it must pdl_wait() before reading that kernel's output).
 template <class... P, class... A>
 cudaError_t launch_pdl(void (*kernel)(P...), dim3 grid, dim3 block, size_t smem, cudaStream_t stream, A&&... args) {
+#if !FP4_SM80
     cudaLaunchAttribute attr[1];
     attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
     attr[0].val.programmaticStreamSerializationAllowed = 1;
+#endif
     cudaLaunchConfig_t config{};
     config.gridDim = grid;
     config.blockDim = block;
     config.dynamicSmemBytes = smem;
     config.stream = stream;
+#if FP4_SM80
+    config.numAttrs = 0;   // no programmatic dependent launch on 8.0 (src/gpu/sm80.cuh)
+#else
     config.attrs = attr;
     config.numAttrs = 1;
+#endif
     return cudaLaunchKernelEx(&config, kernel, std::forward<A>(args)...);
 }
 

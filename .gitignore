@@ -1,3 +1,15 @@
 build/
 __pycache__/
 *.pyc
+
+cmp-logs/
+toolchain/
+/report/
+installed/
+nibbler-cmp-report-*.tar.gz
+llama-swap.yaml
+.update-from
+.update.lock
+SOURCE_COMMIT
+/server/
+/test-data.part/

@@ -200,6 +200,9 @@ struct Parser::Impl {
     bool pending = false;      // a <tool_call> in the thinking, waiting for "<function=" behind it
     std::string pending_text;
     size_t pending_ws = 0;
+#if FP4_FLASH_NEXT
+    std::string held;          // newlines at the end of the thinking so far
+#endif
     CodeTracker track;
     EndReason end_reason = EndReason::stop;
     uint32_t calls_started = 0, calls_done = 0;
@@ -260,6 +263,16 @@ struct Parser::Impl {
     void reasoning(std::string_view t) {
         if (t.empty()) return;
         track.feed(t);
+#if FP4_FLASH_NEXT   // newlines wait for what follows: those right before </think> are the format's
+        const size_t k = t.find_last_not_of('\n');
+        if (k == npos) {
+            held += t;
+            return;
+        }
+        if (!held.empty()) event(EventKind::reasoning, held), held.clear();
+        held.assign(t.substr(k + 1));
+        t = t.substr(0, k + 1);
+#endif
         event(EventKind::reasoning, t);
     }
 
@@ -275,6 +288,9 @@ struct Parser::Impl {
         state = thinking ? State::reasoning : State::content;
         think_open = lead = pending = cut = quiet = false;
         pending_text.clear();
+#if FP4_FLASH_NEXT
+        held.clear();
+#endif
         track.reset();
         end_reason = EndReason::stop;
         calls_started = calls_done = 0;
@@ -321,6 +337,9 @@ struct Parser::Impl {
             if (id == think_close_id) {
                 state = State::content;
                 think_open = false;
+#if FP4_FLASH_NEXT
+                lead = true, held.clear();
+#endif
             } else if (id == call_open_id && track.call_may_open()) {
                 pending = true;   // a call opens here if "<function=" follows
                 pending_text.clear();

@@ -83,7 +83,12 @@ int main(int argc, char** argv) {
     for (float& v : host) x = x * 1664525u + 1013904223u, v = static_cast<float>(x >> 8) / 8388608.f - 1.f;
     float* d_in = nullptr;
     if (cudaMalloc(&d_in, max_values * 4) != cudaSuccess ||
+#if FP4_SM80
+        cudaMemcpy(d_in, host.data(), max_values * 4, cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaDeviceSynchronize() != cudaSuccess)
+#else
         cudaMemcpy(d_in, host.data(), max_values * 4, cudaMemcpyHostToDevice) != cudaSuccess)
+#endif
         return std::printf("FAIL: input buffer\n"), 1;
     auto timer = gpu::EventTimer::create();
     CHECK(timer);
@@ -143,7 +148,11 @@ int main(int argc, char** argv) {
         if (cudaMalloc(&qkv, elems * 2) || cudaMalloc(&o, static_cast<size_t>(rows) * kHidden * 2) ||
             cudaMalloc(&tiles, ht.size() * sizeof(kern::AttnTile)) ||
             cudaMemcpy(qkv, hq.data(), elems * 2, cudaMemcpyHostToDevice) ||
+#if FP4_SM80
+            cudaMemcpy(tiles, ht.data(), ht.size() * sizeof(kern::AttnTile), cudaMemcpyHostToDevice) || cudaDeviceSynchronize())
+#else
             cudaMemcpy(tiles, ht.data(), ht.size() * sizeof(kern::AttnTile), cudaMemcpyHostToDevice))
+#endif
             return std::printf("FAIL: attention buffers\n"), 1;
         if (kern::attention(qkv, tiles, static_cast<int>(ht.size()), o, s) != cudaSuccess) return 1;
         CHECK(timer->start(s));

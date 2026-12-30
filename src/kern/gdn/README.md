@@ -327,6 +327,20 @@ round), at the cost of a second kernel layout (the norm needs the whole head: a 
 Not built; the engine instead sends 64-row K8 products to the int8 tiles (products 6.97 -> ~5.0 ms at 64 rows,
 src/engine).
 
+## The scan in parts (GA100, 2026-12-26, `Layer::o_rows`)
+
+`scan_kernel` keeps a value head on one SM, so 32 (Qwen4) or 48 (Flash-Next) of a CMP 170HX's 74 SMs work in a prompt chunk: on
+Qwen4 the scan was 268 of the 1333 ms of an 8192-row chunk. With `Layer::o_rows` set, `chunk()` launches `part_kernel` instead: a CTA
+holds 4 (Qwen4, 64 CTAs) or 3 (Flash-Next, 144 CTAs, two per SM) of a head's 8 consumer warps. The columns of S are independent of
+each other; only the gated norm needs all 128 of a head, so the parts write the raw rows o (f32) and `norm_kernel` makes r from o and z
+on all SMs. `chunk_hist_kernel` then shifts the history and sets the row gate's words. Every value comes from the functions of the
+whole scan (`step`, `conv_silu_n`, `norm_pair`, `gates`) in the same order: the same bits, checked by `kern_gdn_tests` and
+`flash_tests gdn`. The price: q and k of a key head are computed once per part, and o crosses the memory twice. o lies in the
+engine's shared prompt scratch behind cproj, where Flash-Next's hc workspace is at other times. `NIBBLER_GDN_PARTS=0`: the whole scan.
+
+Measured on 2026-12-26, 4096 rows: Qwen4 1.103 -> 0.871 us per token and layer (1.27x), in the engine 261 -> 207 ms per 8192-row
+chunk; Flash-Next 4561 -> 6243 us, slower, so there it is off unless `NIBBLER_GDN_PARTS=1`.
+
 ## Exactness of the prompt path (design A2, A16, section 16)
 
 The design rejects the chunked WY / low-rank form ("breaks F4"): A16 makes the prompt path the token-serial scan, so a

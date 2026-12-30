@@ -11,3 +11,9 @@ add_executable(chat_tests
 )
 target_link_libraries(chat_tests PRIVATE fp4_chat)
 target_compile_definitions(chat_tests PRIVATE FP4_REPO_DIR="${CMAKE_SOURCE_DIR}")
+
+# Flash-Next's prompts against its own template and tokenizer (flash_check.py)
+if(nibbler_flash_next)
+    add_executable(flash_dump flash_dump.cpp)
+    target_link_libraries(flash_dump PRIVATE fp4_chat)
+endif()

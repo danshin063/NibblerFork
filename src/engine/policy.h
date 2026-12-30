@@ -10,6 +10,9 @@
 
 namespace fp4::engine {
 
+// What the drafter block adds to a round of one slot, in place of the tables' value (0: theirs). Once, before the first round.
+void set_drafter_ms(double ms);
+
 // T(W): ms of a decode round of W rows of one slot, with or without the drafter block. A fixed prior table (measured,
 // README) plus one offset per form, an EWMA of (measured - prior) over the rounds of the request: the offset follows
 // the context length and the machine's state, the table keeps the shape in W.
@@ -98,5 +101,15 @@ int stop_dflash(const DraftCalibration& cal, const RoundCost& cost, bool sampled
 // only gives a row to the token the rule draws anyway, so its choice may depend on d_1 (README "Speculative sampling").
 int best_leaves(const AltCalibration& alt, const RoundCost& cost, bool sampled, double e, int rows,
                 std::span<const float> alt_q, int max_leaves, int max_rows, bool drafter);
+
+// Several slots: is a round of R rows, which emits E tokens, worth growing? A slot's next draft is right with `chance`, each one after
+// it with `keep` of the one before, `left` of them at most. Looks past the steps between the graphs of 8, 16 and 32 rows, where one row
+// alone never pays. It knows nothing about the drafts after the next: whether draft j is offered must not depend on its value
+// (speculative sampling, as stop_dflash).
+struct Grow {
+    double chance, keep;
+    int left;
+};
+bool worth_growing(std::span<const Grow> slots, double E, int R, int max_rows, const RoundCost& cost, bool drafter);
 
 }  // namespace fp4::engine

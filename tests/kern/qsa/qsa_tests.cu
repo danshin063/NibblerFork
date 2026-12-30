@@ -294,7 +294,11 @@ float score_twin(const float* iq /*[4][128]*/, const float* kg) {
 // Stands in for accept: lets its dependents start at once, waits, then writes keep of every slot (~1 ms later). A commit
 // launched after it with PDL that read keep before its wait would see the old value.
 __global__ void late_keep_kernel(qsa::Slot* slots, int n, int keep) {
+#if FP4_SM80
+    asm volatile("" ::: "memory");
+#else
     asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
     const long long t0 = clock64();
     while (clock64() - t0 < 2000000) {
     }

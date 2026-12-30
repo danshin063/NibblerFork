@@ -77,7 +77,12 @@ Result<KernelMemory> kernel_memory() {
     return m;
 }
 
+#if FP4_SM80
+// The CMP 170HX has its own HBM2e: cudaMalloc never takes from the kernel's RAM.
+bool unified_memory() { return false; }
+#else
 bool unified_memory() { return ::access("/dev/dxg", F_OK) != 0; }
+#endif
 
 Result<Pool> memory_pool() {
     Pool p;
@@ -87,8 +92,12 @@ Result<Pool> memory_pool() {
         p.total = km->total, p.free = km->available, p.unified = true;
         return p;
     }
+#if FP4_SM80
+    if (device().cc_major == 0) return fail("the GPU's memory cannot be read before gpu::start");
+#else
     if (device().cc_major == 0)
         return fail("the GPU's memory cannot be read before gpu::start: it belongs to the host of this virtual machine");
+#endif
     size_t free = 0, total = 0;
     FP4_CUDA(cudaMemGetInfo(&free, &total));
     p.total = total, p.free = free;
@@ -106,7 +115,11 @@ Result<void> start_memory(DeviceInfo& d) {
 
 const char* memory_source(bool unified) {
     return unified ? "unified memory: the RAM of /proc/meminfo, in use = MemTotal - MemAvailable"
+#if FP4_SM80
+                   : "the card's own memory, as cudaMemGetInfo counts it";
+#else
                    : "not unified, /dev/dxg: the host's GPU memory as cudaMemGetInfo counts it for this process";
+#endif
 }
 
 }  // namespace detail
@@ -127,6 +140,9 @@ Result<SystemMemory> system_memory() {
     auto km = detail::kernel_memory();
     if (!km) return std::unexpected(km.error());
     SystemMemory m;
+#if FP4_SM80
+    m.discrete = true;
+#endif
     m.ram_total = km->total, m.ram_free = km->available;
     if (detail::unified_memory()) {
         m.unified = true;

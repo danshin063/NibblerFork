@@ -5,7 +5,7 @@
 #
 # usage: tools/gpu.sh [-t seconds] <program> [arguments ...]      (default 75 s)
 # exit code: the program's own; 124 when it was stopped after the timeout.
-# Every run is noted in ~/.cache/nibbler/gpu-jobs.log.
+# Every run is noted in the project folder's cmp-logs/gpu-jobs.log.
 #
 # Under WSL on the laptop the Windows programs share the GPU, so the Windows lock is taken too:
 #   pwsh -File tools\gpu.ps1 C:\Windows\System32\wsl.exe -d Ubuntu-24.04 -- bash <this file> <program> [arguments ...]
@@ -19,7 +19,7 @@ if [ $# -lt 1 ]; then
     echo "usage: gpu.sh [-t seconds] <program> [arguments ...]" >&2
     exit 2
 fi
-dir=${XDG_CACHE_HOME:-$HOME/.cache}/nibbler
+dir=${NIBBLER_LOGS:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/cmp-logs}
 mkdir -p "$dir"
 exec 9>"$dir/gpu.lock"
 waited=$SECONDS
@@ -28,7 +28,7 @@ waited=$((SECONDS - waited))
 started=$(date '+%Y-%m-%d %H:%M:%S')
 t0=$(date +%s.%N)
 # The lock file must not be inherited: a program left running would hold the lock after this script ended.
-timeout --signal=KILL "$limit" "$@" 9>&-
+timeout --foreground --signal=KILL "$limit" "$@" 9>&-
 code=$?
 if [ $code -eq 137 ]; then
     code=124

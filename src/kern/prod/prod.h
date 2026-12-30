@@ -104,6 +104,20 @@ cudaError_t prod_rows_gated(const ProdMatrix& m, const uint16_t* x16, int ldx, f
 // The default launch shape prod() uses for this matrix and ncap (exposed for tests and sweeps).
 ProdLaunch prod_default_launch(const ProdMatrix& m, int ncap);
 
+// The built-in shapes were chosen on another card (README "Speed"). prod_shapes: every shape worth trying for a BF16 matrix at
+// ncap <= 32 rows (at most `most`; none for NVFP4). prod_tune: times them on this card over `count` matrices of one shape in turn (their
+// own weights, so that no cache holds them), x and y as in prod(), and makes the fastest the default for matrices of that shape and
+// n8 tiles from then on, if it is at least 2 % faster. Speed only, the bits stay. For the start, before graphs are captured: not
+// thread-safe. prod_untune forgets all of it.
+int prod_shapes(const ProdMatrix& m, int ncap, ProdLaunch* out, int most);
+struct ProdTuned {
+    double before_us = 0, after_us = 0;   // one launch in the built-in shape and in the chosen one
+    ProdLaunch launch;                    // the chosen one
+};
+cudaError_t prod_tune(const ProdMatrix* m, int count, XFmt xf, const void* x, int ldx, float* y, int ldy, int ncap, cudaStream_t stream,
+                      ProdTuned* tuned);
+void prod_untune();
+
 // Host reference of the NVFP4 fragment order (design F1). codes [M][K/2] and scales [M][K/16] as stored in the
 // checkpoint (row-major, two codes per byte, low nibble = even column) -> codes_f (M K / 2 bytes) and scales_f
 // (M K / 16 bytes). M % 16 == 0, K % 256 == 0. The loader's GPU permutation must produce the same bytes.

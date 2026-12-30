@@ -9,9 +9,21 @@ namespace {
 
 using namespace fp4::kdev;
 
-constexpr int kGatherThreads = kHeads * 8;    // 16 bytes per thread
+constexpr int kParts = kRowBytes / 16;        // 16 bytes of a table row per thread: 8 (Flash-Next 10)
+constexpr int kGatherThreads = kHeads * kParts;
+// Thread t of the gather: head and part. Macros, so that Qwen4's kernels stay the code they were (checked on the PTX).
+#if FP4_FLASH_NEXT
+#define GATHER_HEAD(t) ((t) / kParts)
+#define GATHER_PART(t) ((t) % kParts)
+#else
+#define GATHER_HEAD(t) ((t) >> 3)
+#define GATHER_PART(t) ((t) & 7)
+#endif
 constexpr int kGridRows = 4;                  // rows in flight per thread of the persistent gather
-constexpr int kMixThreads = 256;              // 8 values of one stream per thread
+constexpr int kMixThreads = kHidden / 8;      // 8 values of one stream per thread
+constexpr int kMixWarps = kMixThreads / 32;
+constexpr float kSqrtHidden = kHidden == 2048 ? 45.254833995939045f : 50.59644256269407f;   // sqrt(kHidden)
+static_assert(kHidden == 2048 || kHidden == 2560);
 constexpr int kMixCtas = kMaxWindow * 4;      // CTA (row j, stream s) = (b / 4, b % 4), at most (grid barrier)
 
 // What one launch of the mix kernel does: a window (N into the ring, grid barrier, conv) or one of the two halves of
@@ -50,7 +62,7 @@ __device__ __forceinline__ void store_part(uint16_t* e, int32_t* gout, const flo
     for (int i = 0; i < 4; ++i)
         o[2 * i] = pack_bf16(lut[wv[i] & 0xFF], lut[(wv[i] >> 8) & 0xFF]),
         o[2 * i + 1] = pack_bf16(lut[(wv[i] >> 16) & 0xFF], lut[wv[i] >> 24]);
-    uint4* dst = reinterpret_cast<uint4*>(e + (size_t)j * kHidden + 128 * h + 16 * part);
+    uint4* dst = reinterpret_cast<uint4*>(e + (size_t)j * kHidden + kRowBytes * h + 16 * part);
     dst[0] = make_uint4(o[0], o[1], o[2], o[3]);
     dst[1] = make_uint4(o[4], o[5], o[6], o[7]);
     if (gout && part == 0) gout[j * kHeads + h] = (int32_t)g;
@@ -65,7 +77,7 @@ __global__ void __launch_bounds__(kGatherThreads) gather_kernel(const Gather a, 
     pdl_wait();
     const int W = min(max(*reinterpret_cast<const volatile int32_t*>(a.nrows), 0), ncap);
     if (j >= W) return;
-    const int h = tid >> 3, part = tid & 7;
+    const int h = GATHER_HEAD(tid), part = GATHER_PART(tid);
     const uint64_t g = table_row(a.c, a.c.P[h], a.c.O[h], a.rows[j], h);
     store_part(a.e, a.g, lut, j, h, part, g, *reinterpret_cast<const uint4*>(a.table + g * kRowBytes + 16 * part));
 }
@@ -81,7 +93,7 @@ __global__ void __launch_bounds__(kGatherThreads) gather_grid_kernel(const Gathe
     __syncthreads();
     pdl_wait();
     const int W = min(max(*reinterpret_cast<const volatile int32_t*>(a.nrows), 0), ncap);
-    const int h = tid >> 3, part = tid & 7;
+    const int h = GATHER_HEAD(tid), part = GATHER_PART(tid);
     const uint64_t P = a.c.P[h], O = a.c.O[h];
     for (int j0 = blockIdx.x * kGridRows; j0 < W; j0 += gridDim.x * kGridRows) {
         uint64_t g[kGridRows];
@@ -107,10 +119,15 @@ __global__ void __launch_bounds__(kGatherThreads) gather_grid_kernel(const Gathe
 // 2026-12-16). Every caller's address is 32-byte aligned: 8 channels per thread from row starts of 8,192 / 2,048
 // floats in buffers aligned to 256 bytes (engine arena, cudaMalloc).
 __device__ __forceinline__ void load8(const float* p, float (&v)[8]) {
+#if FP4_SM80
+    const float4 a = __ldcg(reinterpret_cast<const float4*>(p)), b = __ldcg(reinterpret_cast<const float4*>(p + 4));
+    v[0] = a.x, v[1] = a.y, v[2] = a.z, v[3] = a.w, v[4] = b.x, v[5] = b.y, v[6] = b.z, v[7] = b.w;
+#else
     asm volatile("ld.global.cg.v8.f32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8];"
                  : "=f"(v[0]), "=f"(v[1]), "=f"(v[2]), "=f"(v[3]), "=f"(v[4]), "=f"(v[5]), "=f"(v[6]), "=f"(v[7])
                  : "l"(p)
                  : "memory");   // ordered like the ldcg4 it replaces (after the window's grid barrier)
+#endif
 }
 // 8 BF16 stream values (prompt_r16, Mix::R16) in one 16-byte load at L2; 16-byte aligned like load8's addresses.
 __device__ __forceinline__ uint4 load16(const uint16_t* p) {
@@ -120,9 +137,14 @@ __device__ __forceinline__ uint4 load16(const uint16_t* p) {
 }
 // 8 f32 in one 32-byte store (aligned as load8's addresses): whole sectors per instruction instead of half ones.
 __device__ __forceinline__ void store8(float* p, const float (&v)[8]) {
+#if FP4_SM80
+    reinterpret_cast<float4*>(p)[0] = make_float4(v[0], v[1], v[2], v[3]);   // 8.0: no 32-byte stores
+    reinterpret_cast<float4*>(p)[1] = make_float4(v[4], v[5], v[6], v[7]);
+#else
     asm volatile("st.global.v8.f32 [%0], {%1,%2,%3,%4,%5,%6,%7,%8};" ::"l"(p), "f"(v[0]), "f"(v[1]), "f"(v[2]), "f"(v[3]),
                  "f"(v[4]), "f"(v[5]), "f"(v[6]), "f"(v[7])
                  : "memory");
+#endif
 }
 __device__ __forceinline__ void gains8(const uint16_t* p, float (&v)[8]) {
     const uint4 u = __ldg(reinterpret_cast<const uint4*>(p));
@@ -159,7 +181,7 @@ __device__ __forceinline__ void cta_sum(float (&v)[NV], float* red) {
 // stays the code it was.
 template <bool R16>
 __global__ void __launch_bounds__(kMixThreads, 2) mix_kernel(const Mix a, const int base, const int ncap, const MixMode mode) {
-    __shared__ float red1[8 * 3], red2[8];
+    __shared__ float red1[kMixWarps * 3], red2[kMixWarps];
     const int tid = threadIdx.x, b = blockIdx.x, j = base + (b >> 2), s = b & 3;
     const int d0 = 8 * tid, c0 = s * kHidden + d0;   // this thread's 8 channels
     pdl_trigger();
@@ -212,7 +234,7 @@ __global__ void __launch_bounds__(kMixThreads, 2) mix_kernel(const Mix a, const 
         cta_sum(v3, red1);
         const float rk = __frsqrt_rn(__fadd_rn(__fmul_rn(v3[0], 1.0f / kHidden), 1e-6f));
         const float rq = __frsqrt_rn(__fadd_rn(__fmul_rn(v3[1], 1.0f / kHidden), 1e-6f));
-        const float z = __fdiv_rn(__fmul_rn(__fmul_rn(v3[2], rk), rq), 45.254833995939045f);
+        const float z = __fdiv_rn(__fmul_rn(__fmul_rn(v3[2], rk), rq), kSqrtHidden);
         // Step 10: sign(z) sqrt(max(|z|, 1e-6)), 0 for z = 0; step 11: sg = sigmoid(u), G = sg V.
         const float u = z == 0.f ? 0.f : copysignf(__fsqrt_rn(fmaxf(fabsf(z), 1e-6f)), z);
         const float sg = sigmoid(u);
@@ -285,15 +307,21 @@ __global__ void __launch_bounds__(kMixThreads) ring_out_kernel(const Mix a, cons
 
 template <class K, class... A>
 cudaError_t launch(K kernel, int grid, int threads, cudaStream_t stream, bool pdl, A... args) {
+#if !FP4_SM80
     cudaLaunchAttribute attr[1];
     attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
     attr[0].val.programmaticStreamSerializationAllowed = 1;
+#endif
     cudaLaunchConfig_t cfg{};
     cfg.gridDim = dim3(grid);
     cfg.blockDim = dim3(threads);
     cfg.stream = stream;
+#if FP4_SM80
+    (void)pdl;   // no programmatic dependent launch on 8.0 (src/gpu/sm80.cuh)
+#else
     cfg.attrs = attr;
     cfg.numAttrs = pdl ? 1 : 0;
+#endif
     return cudaLaunchKernelEx(&cfg, kernel, args...);
 }
 

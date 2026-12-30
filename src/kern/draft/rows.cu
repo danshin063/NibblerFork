@@ -111,15 +111,14 @@ __global__ void __launch_bounds__(kThreads) rows_kernel(const RowsArgs a) {
             if (!has) return;
             const uint8_t* xs = sm + ((step / SS) % NS) * STAGE + (jj % SS) * 128 + 16 * t;
             const uint32_t s4 = prodcore::comp<jj>(u[4]);
-            const uint32_t c01 = ptx::e4m3x2_to_f16x2(s4), c23 = ptx::e4m3x2_to_f16x2(s4 >> 16);
+            uint32_t c01, c23;
+            ptx::scales4(s4, c01, c23);
             const uint32_t sc[4] = {__byte_perm(c01, 0, 0x1010), __byte_perm(c23, 0, 0x1010), __byte_perm(c01, 0, 0x3232),
                                     __byte_perm(c23, 0, 0x3232)};
             const uint32_t wv[4] = {u[jj].x, u[jj].y, u[jj].z, u[jj].w};
             uint32_t h[4][4];
 #pragma unroll
-            for (int r = 0; r < 4; ++r)
-#pragma unroll
-                for (int p = 0; p < 4; ++p) h[r][p] = ptx::hmul2(ptx::e2m1x2_to_f16x2(wv[r] >> (8 * p)), sc[r]);
+            for (int r = 0; r < 4; ++r) ptx::weights8(wv[r], sc[r], h[r]);
 #pragma unroll
             for (int nt = 0; nt < NT; ++nt) {
                 if (nt > 0 && 8 * nt >= n) break;
@@ -203,6 +202,9 @@ __global__ void __launch_bounds__(kThreads) rows_kernel(const RowsArgs a) {
 
 template <int NT, int SS, int NS>
 cudaError_t go(const RowsArgs& a, cudaStream_t st, bool pdl) {
+#if FP4_SM80
+    static_assert(smem_bytes<NT, SS, NS>() <= ::fp4::gpu::kMaxSmem);
+#endif
     static bool attr = false;
     if (!attr) {
         const cudaError_t e = cudaFuncSetAttribute(rows_kernel<NT, SS, NS>, cudaFuncAttributeMaxDynamicSharedMemorySize,

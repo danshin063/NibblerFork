@@ -249,7 +249,7 @@ bool test_speed() {
         std::string text = "[\"";
         test::Random random(8);
         while (text.size() < (20u << 20)) {
-            static constexpr std::string_view pieces[] = {"计算总和，返回结果。", "größer als die Länge – ", "исходный код ", "données reçues ", "🚀 ", "the buffer\\n"};
+            static constexpr std::string_view pieces[] = {"计算总和，返回结果。", "größer als die Länge – ", "\u0438\u0441\u0445\u043e\u0434\u043d\u044b\u0439 \u043a\u043e\u0434 ", "données reçues ", "🚀 ", "the buffer\\n"};
             text += pieces[random.below(std::size(pieces))];
         }
         text += "\"]";

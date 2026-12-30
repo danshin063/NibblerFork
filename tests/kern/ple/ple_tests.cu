@@ -177,7 +177,11 @@ int main(int argc, char** argv) {
     CK(cudaMalloc(&d.work, ple::workspace_bytes()));
     CK(cudaMemset(d.work, 0, ple::workspace_bytes()));
     cudaStream_t s;
+#if FP4_SM80
+    CK(cudaStreamCreate(&s));   // blocking: waits for the plain cudaMemcpy / cudaMemset calls
+#else
     CK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
+#endif
 
     // ---- Token by token (W = 1), every real row, against float64. ----------------------------------------------
     const int32_t* real = fx.get("real").as<int32_t>();

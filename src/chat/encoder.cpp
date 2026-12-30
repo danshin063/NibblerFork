@@ -35,6 +35,9 @@ enum Fixed : int16_t {
     kSysHead, kUserHead, kAsstHead, kToolHead, kImEndNl, kNlImEndNl, kImEnd, kNl, kNlNl, kThinkOpen, kThinkClose,
     kToolsHead, kToolsTail, kCallOpen, kCallClose, kImage, kVideo,
     kEffortOff, kEffortLow, kEffortHigh, kEffortXhigh, kCallExample,
+#if FP4_FLASH_NEXT
+    kCallTag, kRespOpen, kRespClose, kFlashToolsTail, kFlashToolsTailNl,
+#endif
     kFixedCount
 };
 
@@ -42,6 +45,10 @@ struct FixedText {
     std::string_view text;
     bool special;
 };
+
+#if FP4_FLASH_NEXT
+#define FP4_FLASH_TOOLS_TAIL "</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>"
+#endif
 
 constexpr FixedText kFixed[kFixedCount] = {
     {"<|im_start|>system\n", true},
@@ -68,6 +75,13 @@ constexpr FixedText kFixed[kFixedCount] = {
     {"Reasoning effort is set to high.", false},
     {"Reasoning effort is set to xhigh.", false},
     {"<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n", false},
+#if FP4_FLASH_NEXT
+    {"<tool_call>", true},
+    {"<tool_response>", true},
+    {"</tool_response>", true},
+    {FP4_FLASH_TOOLS_TAIL, true},
+    {FP4_FLASH_TOOLS_TAIL "\n\n", true},
+#endif
 };
 
 constexpr Fixed kHeadOf[4] = {kSysHead, kUserHead, kAsstHead, kToolHead};
@@ -670,7 +684,7 @@ bool Encoder::Impl::read_request(const Value& req, Prompt& out, std::string* err
         }
         i = j;
     }
-    if (opt.late_system_as_user)
+    if (opt.late_system_as_user || FP4_FLASH_NEXT)   // Flash-Next's template refuses a late system message
         for (size_t i = 0; i < msgs.size(); ++i)
             if (msgs[i].role == Role::system && msgs[i].source > 0) msgs[i].role = Role::user;
     if (!out.preserve_thinking) {
@@ -708,6 +722,112 @@ void Encoder::Impl::render(Prompt& out, const EncodeOptions& eo) const {
                              static_cast<uint32_t>(m.source), p.index, 0, *p.value});
     };
 
+#if FP4_FLASH_NEXT
+    // Flash-Next's chat_template.jinja (nvidia/Qwen3.8-Flash-Next-NVFP4). The text between two control tokens is one segment, so
+    // that its ids are those of the whole prompt tokenized at once (".\n\n" is one token); a segment may start after a newline.
+    // high = the template's medium, which has no sentence.
+    const std::string_view effort =
+        out.effort == Effort::xhigh ? "Reasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer."
+        : out.effort == Effort::low ? "Reasoning effort is set to low. Keep your thinking brief and focused, moving directly to the conclusion without unnecessary elaboration."
+                                    : "";
+    // before + the message's content without its outer white space + after; true: the content is not empty
+    const auto content = [&](const Msg* m, std::string before, std::string_view after) {
+        struct Run {
+            std::string text;
+            const Part* part = nullptr;
+        };
+        std::vector<Run> runs(1);
+        for (uint32_t p = m ? m->parts_begin : 0; m && p < m->parts_end; ++p) {
+            if (s.parts[p].kind == PartKind::text) runs.back().text += s.parts[p].text;
+            else runs.back().part = &s.parts[p], runs.emplace_back();
+        }
+        runs.front().text = std::string(py::lstrip(runs.front().text));
+        runs.back().text = std::string(py::rstrip(runs.back().text));
+        const bool some = runs.size() > 1 || !runs.front().text.empty();
+        runs.front().text.insert(0, before);
+        if (some || after != "\n\n") runs.back().text += after;   // "\n\n": what stands between content and a call
+        for (const Run& r : runs) {
+            data(s.arena.copy(r.text));
+            if (r.part) media(*r.part, *m);
+        }
+        return some;
+    };
+    const Msg* sys = !s.msgs.empty() && s.msgs.front().role == Role::system ? &s.msgs.front() : nullptr;
+    bool sys_text = false;
+    for (uint32_t p = sys ? sys->parts_begin : 0; sys && p < sys->parts_end; ++p)
+        sys_text |= s.parts[p].kind != PartKind::text || !py::strip(s.parts[p].text).empty();
+    if (!out.tools.empty() || sys_text || !effort.empty()) {
+        begin_turn(sys ? sys->source : kServerTurn, Role::system);
+        std::string head(effort);
+        if (!head.empty() && (sys_text || !out.tools.empty())) head += "\n\n";
+        if (!out.tools.empty()) {
+            head += "# Tools\n\nYou have access to the following functions:\n\n<tools>\n";
+            for (const ToolSpec& t : out.tools) {
+                const Value* inner = t.function.find("function");
+                const json::Member wrap[2] = {{"type", Value::string("function")}, {"function", inner ? *inner : t.function}};
+                json::dump(inner && t.function["type"].as_string() == "function" ? t.function : Value::object(wrap), head, {.ensure_ascii = false});
+                head += '\n';
+            }
+            data(s.arena.copy(head));
+            fixed(sys_text ? kFlashToolsTailNl : kFlashToolsTail);
+            head.clear();
+        }
+        if (sys_text) content(sys, head, "");
+        else data(s.arena.copy(head));
+        fixed(kImEnd), fixed(kNl);
+    }
+    size_t last_user = 0;
+    for (size_t i = 0; i < s.msgs.size(); ++i)
+        if (s.msgs[i].role == Role::user) last_user = i;
+    for (size_t i = sys ? 1 : 0; i < s.msgs.size(); ++i) {
+        const Msg& m = s.msgs[i];
+        if (m.role == Role::tool) {
+            // consecutive results share one user turn of the model; each keeps a turn of its own in Prompt::turns
+            if (i == 0 || s.msgs[i - 1].role != Role::tool) {
+                begin_turn(m.source, Role::user);
+            } else {
+                out.turns.push_back({m.source, Role::user, 0, 0});
+                turn = static_cast<int32_t>(out.turns.size()) - 1;
+                fixed(kNl);
+            }
+            fixed(kRespOpen);
+            content(&m, "\n", "\n");
+            fixed(kRespClose);
+            if (i + 1 == s.msgs.size() || s.msgs[i + 1].role != Role::tool) fixed(kImEnd), fixed(kNl);
+            continue;
+        }
+        begin_turn(m.source, m.role);
+        if (m.role != Role::assistant) {
+            content(&m, "", "");
+            fixed(kImEnd), fixed(kNl);
+            continue;
+        }
+        const bool calls = m.calls_begin < m.calls_end;
+        std::string before;
+        if (out.preserve_thinking || i > last_user) {
+            fixed(kThinkOpen);
+            data(s.arena.copy("\n" + std::string(py::strip(m.reasoning)) + "\n"));
+            fixed(kThinkClose);
+            before = "\n\n";
+        }
+        content(&m, before, calls ? "\n\n" : "");
+        for (uint32_t c = m.calls_begin; c < m.calls_end; ++c) {
+            if (c > m.calls_begin) fixed(kNl);
+            fixed(kCallTag);
+            data(s.arena.copy("\n" + std::string(s.calls[c].body)));
+            fixed(kCallClose);
+        }
+        fixed(kImEnd), fixed(kNl);
+    }
+    if (eo.add_generation_prompt) {
+        out.turns.push_back({kGenerationPrompt, Role::assistant, 0, 0});
+        turn = static_cast<int32_t>(out.turns.size()) - 1;
+        fixed(kAsstHead), fixed(kThinkOpen);
+        if (out.effort == Effort::off) fixed(kNlNl), fixed(kThinkClose), fixed(kNlNl);
+        else fixed(kNl);
+    }
+    return;
+#endif
     begin_turn(kServerTurn, Role::system);
     fixed(static_cast<Fixed>(kEffortOff + static_cast<int>(out.effort)));
     if (!out.tools.empty()) {

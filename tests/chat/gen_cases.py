@@ -362,7 +362,7 @@ def value(rng, depth=0):
                            '', 'null', '42', 3.0, -0.0])
     if r < 0.6:
         return [value(rng, depth + 1) for _ in range(rng.randint(0, 3))]
-    return {rng.choice(['a', 'b', 'key', 'ключ', 'x y', 'q"t']): value(rng, depth + 1) for _ in range(rng.randint(0, 3))}
+    return {rng.choice(['a', 'b', 'key', '\u043a\u043b\u044e\u0447', 'x y', 'q"t']): value(rng, depth + 1) for _ in range(rng.randint(0, 3))}
 
 
 def content(rng):

@@ -11,6 +11,7 @@
 #include <utility>
 
 #include "src/kern/prod/ptx.cuh"
+#include "src/model/dims.h"
 
 namespace fp4::kern::prodcore {
 
@@ -39,9 +40,14 @@ __device__ __forceinline__ TileRef tile_bf16(const void* w, int M, int K, int ti
     const int r0 = tile * 16;
     return {static_cast<const uint8_t*>(w) + static_cast<size_t>(r0) * K * 2, nullptr, M - r0 < 16 ? M - r0 : 16};
 }
+// Scale quads of a tile (256 values of K each; the last one part filled when K is no multiple of 256).
+__device__ __forceinline__ int scale_quads(int K) {
+    if constexpr (dims::kPartQuads) return (K + 255) >> 8;
+    else return K >> 8;
+}
 __device__ __forceinline__ TileRef tile_nvfp4(const void* codes, const void* scales, int K, int tile) {
     return {static_cast<const uint8_t*>(codes) + static_cast<size_t>(tile) * (K >> 6) * 512,
-            static_cast<const uint8_t*>(scales) + static_cast<size_t>(tile) * (K >> 8) * 256, 16};
+            static_cast<const uint8_t*>(scales) + static_cast<size_t>(tile) * scale_quads(K) * 256, 16};
 }
 
 // A unit is what one warp loads at once: G steps (64 values of K each) of one tile, for its rows g and g+8.
@@ -83,6 +89,17 @@ __device__ __forceinline__ void ldx8(const XT* p, uint32_t* o) {
         o[0] = v.x, o[1] = v.y, o[2] = v.z, o[3] = v.w;
     }
 }
+
+#if FP4_SM80
+// How a K3 product unpacks its weights without the FP4 instructions: a word (8 weights) at a time (ptx::weights8), a pair at a time
+// (the same values, slower) or not at all (the loads alone). The last two are for tests/kern/flash/expert_speed.cu: P::kDecode.
+constexpr int kDecPair = 0, kDecWord = 1, kDecNone = 2;
+template <class P>
+__host__ __device__ constexpr int decode_of() {
+    if constexpr (requires { P::kDecode; }) return P::kDecode;
+    else return kDecWord;
+}
+#endif
 
 // Bytes of shared memory run() needs per CTA: two result buffers per group of C warps (C > 1 only).
 __host__ __device__ constexpr int smem_bytes(int nt, int chains, int warps) {
@@ -152,7 +169,8 @@ __device__ __forceinline__ void run(P& pol, const int K, const int C, float* sme
     // can run several products side by side (moe.cu start_kernel)
     const int group = (vblock < 0 ? static_cast<int>(blockIdx.x) : vblock) * R + gi,
               groups = (vgrid < 0 ? static_cast<int>(gridDim.x) : vgrid) * R;
-    const int S = (K >> 6) / C, s0 = chain * S, U = S / G;
+    constexpr bool kPart = FMT == kNVFP4 && dims::kPartQuads;   // the last unit may have fewer than G steps
+    const int S = (K >> 6) / C, s0 = chain * S, U = kPart ? (S + G - 1) / G : S / G;
 
     ptx::pdl_trigger();
     if constexpr (!P::kStaticWeights) {
@@ -181,10 +199,16 @@ __device__ __forceinline__ void run(P& pol, const int K, const int C, float* sme
         } else {
             const uint8_t* c = tr.w + (static_cast<size_t>(s) * 32 + lane) * 16;
 #pragma unroll
-            for (int jj = 0; jj < G; ++jj) u.w[jj] = ptx::ldw(c + 512 * jj);
+            for (int jj = 0; jj < G; ++jj) {
+                if constexpr (kPart) u.w[jj] = j * G + jj < S ? ptx::ldw(c + 512 * jj) : make_uint4(0, 0, 0, 0);
+                else u.w[jj] = ptx::ldw(c + 512 * jj);
+            }
             const uint8_t* sc = tr.s + (static_cast<size_t>(s >> 2) * 16 + g * 2 + (t >> 1)) * 16;
 #pragma unroll
-            for (int h = 0; h < G / 4; ++h) u.w[G + h] = ptx::ldw(sc + 256 * h);
+            for (int h = 0; h < G / 4; ++h) {
+                if constexpr (kPart) u.w[G + h] = j * G + 4 * h < S ? ptx::ldw(sc + 256 * h) : make_uint4(0, 0, 0, 0);
+                else u.w[G + h] = ptx::ldw(sc + 256 * h);
+            }
         }
     };
 
@@ -204,20 +228,38 @@ __device__ __forceinline__ void run(P& pol, const int K, const int C, float* sme
         }
         sfor<G>([&](auto J) {
             constexpr int jj = decltype(J)::value;
+            if constexpr (kPart)
+                if (j * G + jj >= S) return;   // past the end of the chain: no x there either
             const size_t k0 = static_cast<size_t>(s0 + j * G + jj) * 64;
             if constexpr (FMT == kNVFP4) {
                 // lane (g, t): a0/a1 = rows g/g+8, values 8t..8t+7 of the step (block t/2); a2/a3 = values
                 // 32+8t..32+8t+7 (block 2+t/2). The scale word is {g blk t/2, g blk 2+t/2, g+8 blk t/2, g+8 blk 2+t/2}.
                 const uint32_t s4 = comp<jj % 4>(u.w[G + jj / 4]);
-                const uint32_t c01 = ptx::e4m3x2_to_f16x2(s4), c23 = ptx::e4m3x2_to_f16x2(s4 >> 16);
+                uint32_t c01, c23;
+#if FP4_SM80
+                if constexpr (decode_of<P>() == kDecPair) c01 = ptx::e4m3x2_to_f16x2(s4), c23 = ptx::e4m3x2_to_f16x2(s4 >> 16);
+                else
+#endif
+                    ptx::scales4(s4, c01, c23);
                 const uint32_t sc[4] = {__byte_perm(c01, 0, 0x1010), __byte_perm(c23, 0, 0x1010),
                                         __byte_perm(c01, 0, 0x3232), __byte_perm(c23, 0, 0x3232)};
                 const uint32_t wv[4] = {u.w[jj].x, u.w[jj].y, u.w[jj].z, u.w[jj].w};
                 uint32_t h[4][4];
+#if FP4_SM80
+                if constexpr (decode_of<P>() == kDecNone) {   // tests/kern/flash/expert_speed.cu: the loads alone
 #pragma unroll
-                for (int r = 0; r < 4; ++r)
+                    for (int r = 0; r < 4; ++r) d[0][r] += __uint_as_float((wv[r] ^ sc[r]) & 0x007fffffu);
+                    return;
+                }
+                if constexpr (decode_of<P>() == kDecPair) {
 #pragma unroll
-                    for (int p = 0; p < 4; ++p) h[r][p] = ptx::hmul2(ptx::e2m1x2_to_f16x2(wv[r] >> (8 * p)), sc[r]);
+                    for (int r = 0; r < 4; ++r)
+#pragma unroll
+                        for (int p = 0; p < 4; ++p) h[r][p] = ptx::hmul2(ptx::e2m1x2_to_f16x2(wv[r] >> (8 * p)), sc[r]);
+                } else
+#endif
+#pragma unroll
+                for (int r = 0; r < 4; ++r) ptx::weights8(wv[r], sc[r], h[r]);
 #pragma unroll
                 for (int nt = 0; nt < NT; ++nt) {
                     if (nt > 0 && 8 * nt >= ncol) break;
@@ -341,16 +383,22 @@ __device__ __forceinline__ void run(P& pol, const int K, const int C, float* sme
 // kernel may start while the previous one runs; it must pdl_wait() before reading that kernel's output).
 template <class K, class... A>
 cudaError_t launch(K kernel, int grid, int block, size_t smem, cudaStream_t st, bool pdl, A... args) {
+#if !FP4_SM80
     cudaLaunchAttribute attr[1];
     attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
     attr[0].val.programmaticStreamSerializationAllowed = 1;
+#endif
     cudaLaunchConfig_t cfg{};
     cfg.gridDim = dim3(grid);
     cfg.blockDim = dim3(block);
     cfg.dynamicSmemBytes = smem;
     cfg.stream = st;
+#if FP4_SM80
+    (void)pdl;   // no programmatic dependent launch on 8.0 (src/gpu/sm80.cuh)
+#else
     cfg.attrs = pdl ? attr : nullptr;
     cfg.numAttrs = pdl ? 1 : 0;
+#endif
     return cudaLaunchKernelEx(&cfg, kernel, args...);
 }
 

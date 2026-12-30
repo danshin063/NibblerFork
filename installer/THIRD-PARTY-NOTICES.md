@@ -1,5 +1,8 @@
 # Third-party notices
 
+This is a fork of Nibbler by Helge Keck (https://github.com/HelgeMagnusKeck/Nibbler, MIT License). The original copyright notice and the
+license text are kept in LICENSE; the fork's changes, Copyright (c) 2026 Vadim Danshin, are under the same license.
+
 Nibbler's own code (nibbler.exe, on Linux nibbler, and the scripts) is under the MIT License: see LICENSE. One part
 of the program is not Nibbler's work: stb_image, built into nibbler.exe. FFmpeg, which Nibbler can use for video, is
 not included, nor is libcurl, which the Linux version loads from the system. The
@@ -82,6 +85,32 @@ RadixArk's:
   install.ps1 downloads config.json and model.safetensors unchanged into `models\dflash2`.
 - Used under the terms stated in that repository. At this commit its model card states `license: apache-2.0` and
   its LICENSE file is the Apache License 2.0 with the notice "Copyright 2026 RadixArk".
+
+## Qwen3.8-Flash-Next, NVFP4 checkpoint (downloaded, not included)
+
+- Source: https://huggingface.co/nvidia/Qwen3.8-Flash-Next-NVFP4, commit fc694b54fb0174e0913e6adf86691ef85a4ead47.
+  tools/flash-next.sh downloads its files unchanged into `models/qwen3.8-flash-next-nvfp4`.
+- License: that repository's model card states `license: other`, the NVIDIA Open Model License
+  (nvidia-open-model-license). The checkpoint is a quantized derivative of Qwen/Qwen3.8-Flash-Next. Read the terms on the
+  model's page before using it. The files nibbler-mtp-experts.bin and nibbler-expert-counts.bin, which Nibbler writes beside
+  the weights, are made on the user's machine; the first is a conversion of this checkpoint's own weights.
+
+## DFlash 2 drafter for Qwen3.8-Flash-Next (downloaded, not included)
+
+- Source: https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2, commit a22a1744e85c17364dcc54a6a420af7135d4c7f6.
+  tools/flash-next.sh downloads it unchanged into `models/dflash2-flash-next`.
+- License: Apache License 2.0, as stated in that repository's model card (full text below).
+
+## HumanEval+ (downloaded, not included)
+
+- Source: https://github.com/evalplus/humanevalplus_release, v0.1.10. tools/cmp170hx.sh downloads it for the accuracy test.
+- License: Apache License 2.0. The tasks extend OpenAI's HumanEval (MIT License, Copyright (c) OpenAI).
+
+## Strata (an idea, no code)
+
+- The rules by which experts change places between the card and the RAM (src/engine/expertmove.h) follow the idea and the
+  starting values of Strata's adaptive tier (https://github.com/Niko1221/Strata, MIT License, Copyright (c) 2026 Niko1221 and
+  the Strata contributors). None of its code is included.
 
 ## Apache License 2.0
 

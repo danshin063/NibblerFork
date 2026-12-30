@@ -3,7 +3,11 @@
 // utf8_sequence() in utf8.h; the test program compares the two on millions of texts.
 #include "src/json/utf8.h"
 
+#ifdef __aarch64__
 #include <arm_neon.h>
+#else
+#include "src/json/vec16.h"
+#endif
 
 #include <cstring>
 

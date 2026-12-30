@@ -48,7 +48,11 @@ bool Generator::begin(std::span<const int32_t> prompt, const GenConfig& cfg, std
         const char* e = std::getenv("NIBBLER_SPEC");
         spec = e && std::string_view(e) == "rs" ? 1 : 0;
     }
-    rs_ = spec == 1 && dflash_ && cfg_.sampling.temperature > 0.0f;
+    const char* copy_rows = std::getenv("NIBBLER_COPY_ROWS");
+    copy_rows_ = copy_rows && *copy_rows ? std::clamp(std::atoi(copy_rows), 0, kMaxWindow) : 0;
+    const char* watch = std::getenv("NIBBLER_COPY_WATCH");
+    watch_ = !(watch && *watch == '0');
+    rs_ = spec == 1 && dflash_ && core_.draft_alternatives() && cfg_.sampling.temperature > 0.0f;
     have_drafts_ = have_alt_ = false;
     wide_ = core_.wide_rows();
     confirmed_ = plan_confirmed_ = false;
@@ -85,6 +89,7 @@ bool Generator::start(std::span<const int32_t> prompt, const GenConfig& cfg, con
     if (!core_.reset(slot_, error)) return false;
     const int body = static_cast<int>(prompt.size()) - 1;
     if (cfg_.prompt_chunks && core_.prompt_chunk() > 0 && body > kChunkMin) {
+        core_.next_token(slot_, prompt.back());
         if (!core_.prompt(slot_, prompt.first(static_cast<size_t>(body)), progress, error)) return false;
         return true;
     }
@@ -92,6 +97,7 @@ bool Generator::start(std::span<const int32_t> prompt, const GenConfig& cfg, con
     for (int i = 0; i < body;) {
         const int n = std::min(cfg_.prompt_window, body - i);
         const WindowIn wi{slot_, prompt.subspan(static_cast<size_t>(i), static_cast<size_t>(n))};
+        core_.next_token(slot_, prompt[static_cast<size_t>(i + n)]);
         if (!core_.window(std::span(&wi, 1), Mode::prompt, wo, error)) return false;
         i += n;
         if (progress && !progress(i)) {
@@ -125,7 +131,7 @@ Generator::Proposal Generator::propose(int max_rows, const RoundCost* cost_in) {
     int d_flash = 0, d_look = 0;
     int l_flash = 0;
     if (dflash_ && have_drafts_) {
-        const std::span<const float> q(drafts_q_, static_cast<size_t>(std::min(max_drafts, kDraftCount)));
+        const std::span<const float> q(drafts_q_, static_cast<size_t>(std::min(max_drafts, core_.draft_count())));
         // the tree only for sampled requests: greedy (code) rarely takes a leaf under stage 2 (m5 -2 %)
         const bool tree = tree_ == 2 || (tree_ == 1 && sampled);
         const int max_leaves = tree && have_alt_ && budget >= 2 ? kMaxLeaves : 0;
@@ -156,7 +162,7 @@ Generator::Proposal Generator::propose(int max_rows, const RoundCost* cost_in) {
         match_ = lookup_.find();
         // Only a confirmed copy may grow past 32 rows (README "Wide round policy"); the plain 16+ class once did too
         // (master 0a02a0a: right after an edit its learnt ~0.99 sent a 128-row round that kept 1-20 tokens).
-        d_look = policy_.drafts(match_.length, std::min(match_.avail, max_drafts), cost, dflash_, &v_look, confirmed);
+        d_look = policy_.drafts(match_.length, std::min(match_.avail, copy_rows_ > 1 ? std::min(max_drafts, copy_rows_ - 1) : max_drafts), cost, dflash_, &v_look, confirmed);
     }
     // (rs: v_flash is judged from q_1 alone, so the choice does not depend on d_1)
     if (d_flash > 0 && (d_look == 0 || v_flash >= v_look)) p.source = kSourceDflash, p.drafts = d_flash, p.leaves = l_flash;
@@ -182,7 +188,7 @@ Generator::Proposal Generator::propose(int max_rows, const RoundCost* cost_in) {
     p.confirmed = confirmed && p.source == kSourceLookup;
     stat_dstar_ = -1;
     if (p.source == kSourceDflash && core_.expert_stats() && !rs_) {   // measurement: offer every draft, log the rule's
-        stat_dstar_ = p.drafts, p.drafts = std::min(max_drafts, kDraftCount), p.leaves = 0;
+        stat_dstar_ = p.drafts, p.drafts = std::min(max_drafts, core_.draft_count()), p.leaves = 0;
     }
     double c = 1.0;
     if (p.source == kSourceDflash) {
@@ -229,6 +235,7 @@ WindowIn Generator::plan(const Proposal& p, int drafts, int leaves) {
     dp_.stop_ids = in_think_ && !think_stops_.empty() ? std::span<const int32_t>(think_stops_) : cfg_.stop_ids;
     WindowIn wi{slot_, rows_, &dp_};
     wi.draft = plan_.drafter;
+    if (match_.length >= 8 && !forced_round_) wi.source = match_.start;
     if (rs_) {   // the drafter draws this slot's drafts from q; DFlash drafts of such a block are accepted by the rule
         wi.spec = kSpecDraw;
         if (!forced_round_ && p.source == kSourceDflash && plan_drafts_ > 0) wi.spec |= kSpecAccept;
@@ -335,13 +342,22 @@ bool Generator::finish(const WindowOut& o, int row0, double ms, bool observe, bo
             for (int j = 0; j < d; ++j) std::fprintf(f, " %.4f", drafts_q_[j]);
             std::fprintf(f, " |");
             for (int r = 0; r < W; ++r)
-                for (int l = 0; l < 40; ++l)
-                    for (int k = 0; k < 8; ++k) std::fprintf(f, " %d", xs[(l * 32 + r) * 8 + k]);
+                for (int l = 0; l < kLayers; ++l)
+                    for (int k = 0; k < dims::kTopK; ++k) std::fprintf(f, " %d", xs[(l * 32 + r) * dims::kTopK + k]);
             std::fprintf(f, "\n");
             std::fflush(f);
         }
     }
     if (source == kSourceLookup) policy_.update(match_.length, d, out->accepted, rejected, plan_confirmed_);
+    else if (watch_ && match_.length > 0 && !forced_round_) {
+        // The copy was not offered: would it have held? Without this a class that a few edits made look bad was never tried
+        // again, and the rest of the answer went on without copies (2026-12-23: an edit at 140 instead of 210 tok/s).
+        const std::span<const int32_t> seq = lookup_.tokens();
+        const int n = std::min(match_.avail, e);
+        int k = 0;
+        while (k < n && seq[static_cast<size_t>(match_.start + k)] == out->tokens[static_cast<size_t>(k)]) ++k;
+        policy_.update(match_.length, n, k, k < n);
+    }
     confirmed_ = source == kSourceLookup && d >= kConfirmDrafts && out->accepted == d;
     // the copy run (CopyRuns): its age grows with every full lookup round; a refused draft ends it
     if (confirmed_) run_age_ += e;
@@ -364,7 +380,7 @@ bool Generator::finish(const WindowOut& o, int row0, double ms, bool observe, bo
         std::copy(o.alt, o.alt + kDraftAlt, alt_);
         std::copy(o.alt_q, o.alt_q + kDraftAlt, alt_q_);
     }
-    have_alt_ = have_drafts_;
+    have_alt_ = have_drafts_ && core_.draft_alternatives();
     lookup_.push(out->tokens);
     anchor_ = out->tokens.back();
     generated_ += e;

@@ -65,6 +65,7 @@ snapshots). It needs **33.95 GiB in the GPU share** (weights 21.69; engine 10.66
 | `--image-cache-mib N` (`imageCacheMib`; Picture cache) | the cache of encoded pictures (default 512) | 2,048: +1.50 GiB | 0 |
 | `--prompt-chunk 16384` (`promptChunk`; Larger prompt chunks) | prompts read in 16K-token chunks | +1.02 GiB | 0 |
 | `--copy-wide 128` (`copyWide`; Wide copy rounds) | up to 128 rows per round after a copy from the prompt | +0.59 GiB (row buffers, PLE rings) | +0.09 GiB (larger snapshots) |
+| `--small-kv 0` (Flash-Next build only) | keeps the conversation cache at 4 GiB instead of 2; for several long conversations at the same time ([options.md](options.md), Russian) | 0: experts give up the room (776 fewer on the card) | -8 GiB (no RAM behind the cache) |
 | `--host-cache-gib G` (`hostCacheGib`; Keep evicted conversations in RAM) | conversations the GPU pool evicts kept in RAM | 0 | exactly G (8: +8.00) |
 | `--tables-gpu` (`tablesGpu`), **experimental** | the gather tables in the GPU share instead of pinned RAM | +20.26 GiB | -20.26 GiB |
 | `--snap-stride N` (`snapStride`; Fast follow-up questions on long documents) | more snapshots along long reads | 0 | 0 (the same pool) |
@@ -133,6 +134,8 @@ auto choices and the advice need the server stopped. The installer's check says 
 - **The KV pool (`--kv-gib 0`, the default): auto.** It starts at 4 GiB and takes what is free in the share above the
   block and a 6 GiB reserve, up to 16 GiB: a 32 GiB share keeps about 4 GiB, a 64 GiB share 16 GiB (789,504 tokens
   with the 16-bit cache). When even 4 GiB do not fit it gives way down to 1 GiB. A set `--kv-gib` is kept or refused.
+- **Flash-Next on a discrete card:** the pool is 2 GiB (one whole context at least, 4 GiB at most), the rest goes to
+  experts, and 8 GiB of RAM hold what it evicts. `--small-kv 0` brings back 4 GiB; `--kv-gib` sets it outright.
 - **The snapshot pool (`--snapshots auto`, the default): auto.** 32 entries; 64 when the auto pool grew above 4 GiB
   and the pinned total still leaves 4 GiB of both the free RAM and the free shared GPU memory; fewer, down to 8, when
   the pinned room is short. A set number is kept or refused.

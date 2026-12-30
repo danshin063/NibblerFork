@@ -303,7 +303,7 @@ int compare_sections(const std::vector<Section>& got, const std::vector<Section>
 
 // ---- prompt_r16 (hc.h Read::R16): read_chunk with BF16 streams. Logical row r takes input row r % kInRows of a case,
 // its streams rounded to BF16 (rows from kInRows on: R and y scaled by 0.75, so they differ from the first copy).
-constexpr int kR16Rows = 640;   // more than one sub-chunk of 256 and of 512 rows
+constexpr int kR16Rows = FP4_SM80 ? 896 : 640;   // more than one sub-chunk of 256 and of 512 rows (GA100: of 768)
 constexpr int kHc2Levels = 2;  // Read::hc2 levels checked (hc.h)
 uint16_t host_bf16(float v) {
     const __nv_bfloat16 h = __float2bfloat16_rn(v);
@@ -450,7 +450,7 @@ int main(int argc, char** argv) {
     DevModule mod_fin = load_module(P + "hyper_connection_mixer", false);
 
     // Chunk tests use up to kChunkRows rows; every buffer is sized for that.
-    const int kChunkRows = 320;
+    const int kChunkRows = FP4_SM80 ? 832 : 320;   // more than one sub-chunk (GA100: of 256, 384 or 768 rows, NIBBLER_HC_SUB)
     Bufs b{};
     b.cap = kChunkRows;
     CK(cudaMalloc(&b.R, (size_t)b.cap * hc::kWidth * 4));
@@ -1042,7 +1042,11 @@ int main(int argc, char** argv) {
                    reinterpret_cast<const uint16_t*>(p + 16384 + 2 * 4194304), s.fmt};
     }
     cudaStream_t st;
+#if FP4_SM80
+    CK(cudaStreamCreate(&st));   // blocking: waits for the plain cudaMemcpy / cudaMemset calls
+#else
     CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+#endif
     std::printf("speed (%s): %d reads per graph, %zu B per read, byte model at 280 GB/s: %.2f us per read\n",
                 e4 ? "E4M3" : "BF16", kChain, read_b, read_b / 280e3);
     struct Speed {

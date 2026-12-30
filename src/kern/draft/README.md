@@ -9,6 +9,11 @@ and allocate nothing; a slot's results have the same bits whatever other slots s
 Reference: `tools/ref/drafter_ref.py` (numpy, spec 08 section 4; its `--engine` mode applies the rounding points
 below). Fixture: `tests/kern/draft/data/draft_cases.bin`, written by `drafter_ref.py fixture`.
 
+Two models: the sizes in `draft.h` follow `FP4_FLASH_NEXT`. The numbers in this file are Qwen4's. Qwen3.8-Flash-Next's drafter
+(incoai/Qwen3.8-Flash-Next-DFlash2) has rows of 2560, 32 heads of 128 (Q is 4096 wide), 8 K/V heads, FF 7680, RoPE theta 1e4, and a
+block whose rows all see each other (`kDraftCausal` false). Its taps are the means of the 4 hyper-connection streams after layers 5, 15,
+25, 35, 45 (`tap_mean` in `src/engine/kernels.h`). Its test: `flash_tests dflash` (`tests/kern/flash/dflash_test.cu`).
+
 ## Interface (`draft.h`)
 
 | Call | What |

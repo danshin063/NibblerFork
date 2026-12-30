@@ -60,10 +60,14 @@ __device__ __forceinline__ uint32_t smem_addr(const void* p) {
 // The 4 code bytes of w to f16 pairs, byte p -> o[p] (= ptx::e2m1x2_to_f16x2(w >> 8 p), the same conversion): the
 // bytes as b8 operands let ptxas select them inside the conversion instead of shifting each one out first.
 __device__ __forceinline__ void e2m1x8_to_f16x2(uint32_t w, uint32_t (&o)[4]) {
+#if FP4_SM80
+    softfp::e2m1x8_to_f16x8(w, o);
+#else
     asm("{ .reg .b8 b0, b1, b2, b3; mov.b32 {b0, b1, b2, b3}, %4;\n\t"
         "cvt.rn.f16x2.e2m1x2 %0, b0; cvt.rn.f16x2.e2m1x2 %1, b1; cvt.rn.f16x2.e2m1x2 %2, b2; cvt.rn.f16x2.e2m1x2 %3, b3; }"
         : "=r"(o[0]), "=r"(o[1]), "=r"(o[2]), "=r"(o[3])
         : "r"(w));
+#endif
 }
 
 // One CTA = WM x WN warps; a warp computes MI m16 tiles x NI n8 tiles. C = the matrix's K-plan chains (1, 2, 4, 8),
@@ -454,6 +458,7 @@ __device__ __forceinline__ void gemm(P& pol, const int K, uint8_t* smem) {
     // independent mma lie between two that share an accumulator. Each accumulator sees i = 0, 1, 2, 3 in order (A1).
     // Half the fragment registers of a whole step stay live.
     int cgrp = 0, na = 0;   // scale ring slot of the computed step; n8 tiles of this warp with rows (current job)
+    int csteps = 0;         // K steps of the computed job (read only with part-filled quads)
     auto compute = [&](int slot, int st) {
         const uint8_t* As = smem + slot * G::STAGE;
         const uint8_t* Bs = As + G::ABYTES;
@@ -554,7 +559,8 @@ __device__ __forceinline__ void gemm(P& pol, const int K, uint8_t* smem) {
                     wv[mi] = *reinterpret_cast<const uint4*>(As + tl * 512 + lane * 16);
                     const uint8_t* sr = smem + ST * G::STAGE + (cgrp & 1) * G::SRING + tl * 256;
                     const uint32_t s4 = *reinterpret_cast<const uint32_t*>(sr + (2 * g + (t >> 1)) * 16 + (st & 3) * 4);
-                    const uint32_t c01 = ptx::e4m3x2_to_f16x2(s4), c23 = ptx::e4m3x2_to_f16x2(s4 >> 16);
+                    uint32_t c01, c23;
+                    ptx::scales4(s4, c01, c23);
                     sc[mi][0] = __byte_perm(c01, 0, 0x1010), sc[mi][1] = __byte_perm(c23, 0, 0x1010);
                     sc[mi][2] = __byte_perm(c01, 0, 0x3232), sc[mi][3] = __byte_perm(c23, 0, 0x3232);
                 }
@@ -626,7 +632,14 @@ __device__ __forceinline__ void gemm(P& pol, const int K, uint8_t* smem) {
                         if (na == decltype(k)::value) mmas(k);
                 });
             });
-            if (FMT == kNVFP4 && (st & 3) == 3) ++cgrp;
+            if constexpr (FMT == kNVFP4 && dims::kPartQuads) {
+                // The job's last quad may hold fewer than 4 steps (K = 640: 2). The ring stays safe: a slot is written anew
+                // when the quad after the next one loads, at most ST - 1 steps ahead of the computed one, so with U = 2 and ST = 4
+                // a quad of 2 steps between them is enough (a policy with such quads must have U = 2).
+                if ((st & 3) == 3 || st == csteps - 1) ++cgrp;
+            } else {
+                if (FMT == kNVFP4 && (st & 3) == 3) ++cgrp;
+            }
         }
     };
 
@@ -709,6 +722,7 @@ __device__ __forceinline__ void gemm(P& pol, const int K, uint8_t* smem) {
         if constexpr (kSkip) na = __shfl_sync(0xffffffffu, (pol.ncols(jb) - wn * NI * 8 + 7) >> 3, 0);
         // The job's chains, each S steps in ascending k (S a multiple of U), then the tree step.
         const int nst = ksteps(jb);
+        csteps = nst;
         if constexpr (kAlt) {
             // Two K-plans: one loop for both, so the step's code exists once; the tree step is chosen at each
             // chain's end.
@@ -782,6 +796,9 @@ __global__ void __launch_bounds__(G::NT, G::kMinB) kernel(P p, int K) {
 // The dynamic shared memory opt-in of kernel<G, P>, once.
 template <class G, class P>
 cudaError_t opt_in() {
+#if FP4_SM80
+    static_assert(smem_bytes<G>() <= ::fp4::gpu::kMaxSmem);
+#endif
     static bool attr = false;
     if (!attr) {
         const cudaError_t e = cudaFuncSetAttribute(kernel<G, P>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes<G>());

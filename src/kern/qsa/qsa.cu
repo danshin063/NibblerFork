@@ -6,6 +6,9 @@
 // never changes a bit. Built with --fmad=false; FMAs are written as __fmaf_rn.
 #include "src/kern/qsa/qsa.h"
 
+#if FP4_SM80
+#include "src/gpu/sm80.cuh"
+#endif
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 
@@ -18,8 +21,32 @@ namespace {
 
 constexpr unsigned kFull = 0xffffffffu;
 
+// The attention kernels take 8 query heads per CTA, all of one key/value head: block b = blockIdx.y has the heads HEAD0(b) ..
+// HEAD0(b) + 7 of key/value head KV_OF(b). Flash-Next has 12 query heads per key/value head: two blocks that overlap (0-7 and
+// 4-11); the four heads in both get the same bits from each and are stored twice. Macros, so that Qwen4's code stays as it was.
+#if FP4_FLASH_NEXT
+#define HEAD0(b) (12 * ((b) >> 1) + 4 * ((b) & 1))
+#define KV_OF(b) ((b) >> 1)
+#define BLOCK_OF(y) ((y) * L.block_step)
+#define ATTEND_BLOCKS(L) ((L).head_blocks)
+constexpr int kHeadBlocks = 2 * kKvHeads;
+static_assert(kHeads == 12 * kKvHeads);
+#else
+#define HEAD0(b) (8 * (b))
+#define KV_OF(b) (b)
+#define BLOCK_OF(y) (y)
+#define ATTEND_BLOCKS(L) kHeadBlocks
+constexpr int kHeadBlocks = kKvHeads;
+static_assert(kHeads == 8 * kKvHeads);
+#endif
+
+#if FP4_SM80
+__device__ __forceinline__ void pdl_trigger() { asm volatile("" ::: "memory"); }
+__device__ __forceinline__ void pdl_wait() { asm volatile("" ::: "memory"); }
+#else
 __device__ __forceinline__ void pdl_trigger() { asm volatile("griddepcontrol.launch_dependents;" ::: "memory"); }
 __device__ __forceinline__ void pdl_wait() { asm volatile("griddepcontrol.wait;" ::: "memory"); }
+#endif
 
 // inv_freq[i] = float32(1e7^(-i/32)), correctly rounded (spec 03 4.2; the reference's own float32 power function is
 // platform-dependent in the last bit, so the engine fixes one value).
@@ -210,8 +237,13 @@ __device__ __forceinline__ float f16_val(uint32_t h) { return __half2float(__ush
 // subnormal, +-0) set to +0: f16_bits of both. y = (h & 0x7c007c00) + 0x7c007c00 has bit 15 of a half set iff its
 // exponent is nonzero (no carry between the halves); prmt replicates bits 15 and 31 over their halves.
 __device__ __forceinline__ uint32_t f16x2_bits(float lo, float hi) {
+#if FP4_SM80
+    const uint32_t h = sm80::f16x2_rn(lo, hi);
+    uint32_t m;
+#else
     uint32_t h, m;
     asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(h) : "f"(hi), "f"(lo));
+#endif
     const uint32_t y = (h & 0x7c007c00u) + 0x7c007c00u;
     asm("prmt.b32 %0, %1, %1, 0xBB99;" : "=r"(m) : "r"(y));
     return h & m;
@@ -257,12 +289,12 @@ __device__ __forceinline__ int row_cells(int pos, int budget) {
 // ---------------------------------------------------------------------------------------------------------------
 // prep: one CTA per row, warp roles 0..15 query heads, 16..17 key/value heads, 18..21 index query heads, 22 raw
 // index key and group key. Rows below hist_rows also zero their score histogram.
-constexpr int kPrepWarps = 23;
+constexpr int kPrepWarps = kHeads + 7;
 
 __global__ void __launch_bounds__(32 * kPrepWarps) prep_kernel(const Layer L, int hist_rows) {
     pdl_trigger();
     const int r = blockIdx.x, w = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const bool rot = w == 0 || w == 22;
+    const bool rot = w == 0 || w == kHeads + 6;
     // Three-axis positions (Layer::pos3): the flag is loaded before the slot search, so the two latencies overlap.
     const bool three = rot && L.pos3 != nullptr && *L.pos3_on != 0;
     Row row;
@@ -273,15 +305,15 @@ __global__ void __launch_bounds__(32 * kPrepWarps) prep_kernel(const Layer L, in
     if (found && rot) {   // positions are known before the wait
         float c0, s0;
         if (three) {   // the row's own (t, h, w), or those of its group's first cell
-            const int32_t* p = L.pos3 + (size_t)r * 8 + (w == 22 ? 3 : 0);
+            const int32_t* p = L.pos3 + (size_t)r * 8 + (w == kHeads + 6 ? 3 : 0);
             rope_lane3(p[0], p[1], p[2], lane, c0, s0);
         } else {   // the group starts at cell pos & ~3, its position is that cell's + delta (not (pos + delta) & ~3)
-            rope_lane((w == 22 ? (row.pos & ~3) : row.pos) + row.delta, lane, c0, s0);
+            rope_lane((w == kHeads + 6 ? (row.pos & ~3) : row.pos) + row.delta, lane, c0, s0);
         }
-        s_rot[w == 22][0][lane] = c0, s_rot[w == 22][1][lane] = s0;
+        s_rot[w == kHeads + 6][0][lane] = c0, s_rot[w == kHeads + 6][1][lane] = s0;
     }
     __syncthreads();
-    const float c = s_rot[w == 22][0][lane], s = s_rot[w == 22][1][lane];
+    const float c = s_rot[w == kHeads + 6][0][lane], s = s_rot[w == kHeads + 6][1][lane];
     pdl_wait();
     if (w == 0 && L.hist && r < hist_rows) {
 #pragma unroll
@@ -289,15 +321,15 @@ __global__ void __launch_bounds__(32 * kPrepWarps) prep_kernel(const Layer L, in
     }
     if (!found) return;
     const int pos = row.pos;
-    if (w < 16) {
+    if (w < kHeads) {
         if (!L.qn) return;
         float x[8];
         load_f32(L.q + (size_t)r * L.ld_q + 512 * w + 8 * lane, x);
         rms_norm(x, L.w.q_norm, lane);
         rotate(x, c, s, lane);
         store_f32(L.qn + ((size_t)r * kHeads + w) * kDim + 8 * lane, x);
-    } else if (w < 18) {
-        const int j = w - 16;
+    } else if (w < kHeads + 2) {
+        const int j = w - kHeads;
         float x[8], v[8];
         load_f32(L.k + (size_t)r * L.ld_k + kDim * j + 8 * lane, x);
         load_f32(L.v + (size_t)r * L.ld_v + kDim * j + 8 * lane, v);
@@ -319,9 +351,9 @@ __global__ void __launch_bounds__(32 * kPrepWarps) prep_kernel(const Layer L, in
             make_uint4(pack_bf16(x[0], x[1]), pack_bf16(x[2], x[3]), pack_bf16(x[4], x[5]), pack_bf16(x[6], x[7]));
         *reinterpret_cast<uint4*>(blk + kLayerV + cell) =
             make_uint4(pack_bf16(v[0], v[1]), pack_bf16(v[2], v[3]), pack_bf16(v[4], v[5]), pack_bf16(v[6], v[7]));
-    } else if (w < 22) {
+    } else if (w < kHeads + 6) {
         if (!L.iq || row_dense(pos, L.budget)) return;
-        const int h = w - 18;
+        const int h = w - kHeads - 2;
         float x[4];
         load_f32(L.ik + (size_t)r * L.ld_ik + kIdxDim * h + 4 * lane, x);
         rms_norm(x, L.w.iq_norm, lane);
@@ -1075,19 +1107,19 @@ __device__ __forceinline__ int sel_cell(const int32_t* sel_row, int ci, int budg
 }
 
 // Stores one row's chunk result (decode windows): o of dims 16 mt + g (+ 8), heads 2t, 2t + 1; m, l by lanes 0..3.
-__device__ __forceinline__ void store_part(const Layer& L, int r, int j, int z, int mt, const float (&o)[4], int lane) {
+__device__ __forceinline__ void store_part(const Layer& L, int r, int hb, int z, int mt, const float (&o)[4], int lane) {
     const int g = lane >> 2, t = lane & 3;
 #pragma unroll
     for (int hh = 0; hh < 2; ++hh) {
-        float* po = L.part_o + (((size_t)r * kHeads + 8 * j + 2 * t + hh) * kMaxChunks + z) * kDim + 16 * mt + g;
+        float* po = L.part_o + (((size_t)r * kHeads + HEAD0(hb) + 2 * t + hh) * kMaxChunks + z) * kDim + 16 * mt + g;
         po[0] = o[hh];
         po[8] = o[2 + hh];
     }
 }
-__device__ __forceinline__ void store_ml(const Layer& L, int r, int j, int z, float m0, float m1, float l0, float l1,
+__device__ __forceinline__ void store_ml(const Layer& L, int r, int hb, int z, float m0, float m1, float l0, float l1,
                                          int lane) {
     if (lane >= 4) return;
-    float* ml = L.part_ml + (((size_t)r * kHeads + 8 * j + 2 * lane) * kMaxChunks + z) * 2;
+    float* ml = L.part_ml + (((size_t)r * kHeads + HEAD0(hb) + 2 * lane) * kMaxChunks + z) * 2;
     ml[0] = m0, ml[1] = l0;
     ml[kMaxChunks * 2] = m1, ml[kMaxChunks * 2 + 1] = l1;
 }
@@ -1106,7 +1138,7 @@ __global__ void __launch_bounds__(32 * kRowWarps) attend_kernel(const Layer L) {
     __shared__ SplitShared sh;
     __shared__ long long s_off[kChunk];
     __shared__ long long s_eo[KV8 ? kChunk : 1];
-    const int r = blockIdx.x, j = blockIdx.y, z = blockIdx.z;
+    const int r = blockIdx.x, hb = BLOCK_OF(blockIdx.y), j = KV_OF(hb), z = blockIdx.z;
     const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5;
     Row row;
     const bool found = find_row(L.slots, L.max_slots, r, row);
@@ -1142,21 +1174,21 @@ __global__ void __launch_bounds__(32 * kRowWarps) attend_kernel(const Layer L) {
         load(nload, 0);
         if (nr == 1) {
             QFrag f;
-            load_qfrag(L.qn + ((size_t)r * kHeads + 8 * j) * kDim, lane, f);
+            load_qfrag(L.qn + ((size_t)r * kHeads + HEAD0(hb)) * kDim, lane, f);
             arrive();
             __syncthreads();
             float o[4][4], m0, m1, l0, l1;
             split_chunk(sK, sK, min(kChunk, row.pos + 1 - c0), f, w, lane, sh, o, m0, m1, l0, l1,
                         [&] { load(nload, 1); }, [&] { arrive(); });
 #pragma unroll
-            for (int m = 0; m < 4; ++m) store_part(L, r, j, z, 4 * w + m, o[m], lane);
-            if (w == 0) store_ml(L, r, j, z, m0, m1, l0, l1, lane);
+            for (int m = 0; m < 4; ++m) store_part(L, r, hb, z, 4 * w + m, o[m], lane);
+            if (w == 0) store_ml(L, r, hb, z, m0, m1, l0, l1, lane);
             return;
         }
         const int rw = r + w, n = row.pos + w + 1 - c0;   // this warp's row and its cells in the chunk
         const bool on = w < nr && n > 0;
         QFrag f;
-        if (on) load_qfrag(L.qn + ((size_t)rw * kHeads + 8 * j) * kDim, lane, f);
+        if (on) load_qfrag(L.qn + ((size_t)rw * kHeads + HEAD0(hb)) * kDim, lane, f);
         arrive();
         __syncthreads();
         uint32_t pf[4][4];
@@ -1165,7 +1197,7 @@ __global__ void __launch_bounds__(32 * kRowWarps) attend_kernel(const Layer L) {
         if (on) nt = warp_softmax(sK, min(kChunk, n), f, lane, pf, m0, m1, l0, l1);
         __syncthreads();   // K read by all rows
         load(nload, 1);
-        if (on) store_ml(L, rw, j, z, m0, m1, l0, l1, lane);
+        if (on) store_ml(L, rw, hb, z, m0, m1, l0, l1, lane);
         arrive();
         __syncthreads();
         if (!on) return;
@@ -1178,7 +1210,7 @@ __global__ void __launch_bounds__(32 * kRowWarps) attend_kernel(const Layer L) {
 #pragma unroll
                 for (int m = 0; m < 8; ++m) pv_step(sK, kb, 8 * h + m, pf[kb], lane, o[m]);
 #pragma unroll
-            for (int m = 0; m < 8; ++m) store_part(L, rw, j, z, 8 * h + m, o[m], lane);
+            for (int m = 0; m < 8; ++m) store_part(L, rw, hb, z, 8 * h + m, o[m], lane);
         }
         return;
     }
@@ -1191,14 +1223,14 @@ __global__ void __launch_bounds__(32 * kRowWarps) attend_kernel(const Layer L) {
     __syncthreads();
     load(n, 0);
     QFrag f;
-    load_qfrag(L.qn + ((size_t)r * kHeads + 8 * j) * kDim, lane, f);
+    load_qfrag(L.qn + ((size_t)r * kHeads + HEAD0(hb)) * kDim, lane, f);
     arrive();
     __syncthreads();
     float o[4][4], m0, m1, l0, l1;
     split_chunk(sK, sK, n, f, w, lane, sh, o, m0, m1, l0, l1, [&] { load(n, 1); }, [&] { arrive(); });
 #pragma unroll
-    for (int m = 0; m < 4; ++m) store_part(L, r, j, z, 4 * w + m, o[m], lane);
-    if (w == 0) store_ml(L, r, j, z, m0, m1, l0, l1, lane);
+    for (int m = 0; m < 4; ++m) store_part(L, r, hb, z, 4 * w + m, o[m], lane);
+    if (w == 0) store_ml(L, r, hb, z, m0, m1, l0, l1, lane);
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1520,6 +1552,14 @@ template <int kSt> struct Bd2Shared {
     uint32_t m1, m2;                         // largest B1, B2 of the slice (f32 bits, >= 0)
 };
 
+#if FP4_SM80
+// The ring of forms 2 and 3 needs mbarriers (9.0): those forms are not launched here (bound_form). The calls stay in
+// the kernel's text for kSt > 2 only, which is never instantiated.
+__device__ __forceinline__ void bd_bar_init(unsigned long long*, uint32_t) { __trap(); }
+__device__ __forceinline__ void bd_bar_arrive(unsigned long long*) { __trap(); }
+__device__ __forceinline__ void bd_bar_cp_arrive(unsigned long long*) { __trap(); }
+__device__ __forceinline__ void bd_bar_wait(unsigned long long*, uint32_t) { __trap(); }
+#else
 // CTA-scope mbarriers of the bound ring: arrive releases this thread's (after __syncwarp: its warp's) shared
 // accesses before it; the wait acquires them.
 __device__ __forceinline__ void bd_bar_init(unsigned long long* b, uint32_t count) {
@@ -1544,12 +1584,17 @@ __device__ __forceinline__ void bd_bar_wait(unsigned long long* b, uint32_t pari
             : "memory");
     } while (!ok);
 }
+#endif
 
 // two lb values >= +0 to f16 toward zero (= rounded down), lo in the low half
 __device__ __forceinline__ uint32_t f16x2_rz(float lo, float hi) {
+#if FP4_SM80
+    return sm80::f16x2_rz_pos(lo, hi);
+#else
     uint32_t h;
     asm("cvt.rz.satfinite.f16x2.f32 %0, %1, %2;" : "=r"(h) : "f"(hi), "f"(lo));
     return h;
+#endif
 }
 // lb's count into the row's histogram at shared address row (word lb >> 9, half (lb >> 8) & 1)
 __device__ __forceinline__ void hist_add(uint32_t row, uint32_t lb) {
@@ -2345,6 +2390,9 @@ struct PickTail {   // after the gather: the page table, the uncertain candidate
     };
 };
 
+#if FP4_SM80
+static_assert(sizeof(SelShared) + kIdxHeads * kIdxDim * 4 + 64 <= 48 * 1024 && sizeof(SelShared) + sizeof(PickTail) <= 100 * 1024);
+#endif
 template <bool Wave>
 __global__ void __launch_bounds__(kSelThreads) pick_kernel(const Layer L, int rb, int wave_min) {
     pdl_trigger();
@@ -2353,7 +2401,12 @@ __global__ void __launch_bounds__(kSelThreads) pick_kernel(const Layer L, int rb
     const bool found = find_row(L.slots, L.max_slots, r, row);
     __shared__ SelShared sh;
     __shared__ __align__(16) float sq[kIdxHeads][kIdxDim];
+#if FP4_SM80
+    extern __shared__ __align__(16) uint8_t ptm[];   // PickTail: dynamic, static shared memory ends at 48 KB on 8.0
+    PickTail& pt = *reinterpret_cast<PickTail*>(ptm);
+#else
     __shared__ __align__(16) PickTail pt;
+#endif
     int32_t* const spg = pt.a.spg;
     uint16_t* const uidx = pt.a.uidx;
     uint32_t* const usc = pt.a.usc;
@@ -2469,12 +2522,12 @@ __global__ void __launch_bounds__(kSelThreads) pick_kernel(const Layer L, int rb
 }
 
 // A dense prompt row's u from its merged accumulators (all 16 dim tiles of its key/value head j).
-__device__ __forceinline__ void store_rows_u(const Layer& L, int r, int j, int lane, const float (&acc)[16][4], float L0,
+__device__ __forceinline__ void store_rows_u(const Layer& L, int r, int hb, int lane, const float (&acc)[16][4], float L0,
                                              float L1) {
     const int g = lane >> 2, t = lane & 3;
 #pragma unroll
     for (int hh = 0; hh < 2; ++hh) {
-        const int h = 8 * j + 2 * t + hh;
+        const int h = HEAD0(hb) + 2 * t + hh;
         const float l = hh ? L1 : L0;
         const float* gate = L.q + (size_t)r * L.ld_q + 512 * h + kDim;
 #pragma unroll
@@ -2499,7 +2552,7 @@ __global__ void __launch_bounds__(32 * kPromptWarps, 1) prompt_dense_kernel(cons
     __shared__ int s_T[kPromptWarps];
     __shared__ long long s_off[2][kChunk];
     __shared__ long long s_eo[KV8 ? 2 : 1][kChunk];
-    const int j = blockIdx.y, tid = threadIdx.x, lane = tid & 31, w = tid >> 5;
+    const int hb = blockIdx.y, j = KV_OF(hb), tid = threadIdx.x, lane = tid & 31, w = tid >> 5;
     const int r = kPromptWarps * blockIdx.x + w;
     Row row;
     const bool found = find_row(L.slots, L.max_slots, r, row);
@@ -2535,7 +2588,7 @@ __global__ void __launch_bounds__(32 * kPromptWarps, 1) prompt_dense_kernel(cons
         land_rows(st, sK, 0, tid, nthr);
         issue_rows(st, L, s_off[0], s_eo[0], min(kChunk, Tmax), 1, 0, tid, nthr);
         QFrag f;
-        if (mine) load_qfrag(L.qn + ((size_t)r * kHeads + 8 * j) * kDim, lane, f);
+        if (mine) load_qfrag(L.qn + ((size_t)r * kHeads + HEAD0(hb)) * kDim, lane, f);
         float acc[16][4];
 #pragma unroll
         for (int m = 0; m < 16; ++m) acc[m][0] = acc[m][1] = acc[m][2] = acc[m][3] = 0.f;
@@ -2580,7 +2633,7 @@ __global__ void __launch_bounds__(32 * kPromptWarps, 1) prompt_dense_kernel(cons
                 issue_rows(st, L, s_off[(z + 1) & 1], s_eo[(z + 1) & 1], nn, 1, 0, tid, nthr);
             }
         }
-        if (mine) store_rows_u(L, r, j, lane, acc, L0, L1);
+        if (mine) store_rows_u(L, r, hb, lane, acc, L0, L1);
         return;
     }
     load_cells(sK, L, s_off[0], min(kChunk, Tmax), 0, 0, tid, 32 * kPromptWarps);
@@ -2588,7 +2641,7 @@ __global__ void __launch_bounds__(32 * kPromptWarps, 1) prompt_dense_kernel(cons
     load_cells(sV, L, s_off[0], min(kChunk, Tmax), 1, 1, tid, 32 * kPromptWarps);
     cp_commit();
     QFrag f;
-    if (mine) load_qfrag(L.qn + ((size_t)r * kHeads + 8 * j) * kDim, lane, f);
+    if (mine) load_qfrag(L.qn + ((size_t)r * kHeads + HEAD0(hb)) * kDim, lane, f);
     float acc[16][4];
 #pragma unroll
     for (int m = 0; m < 16; ++m) acc[m][0] = acc[m][1] = acc[m][2] = acc[m][3] = 0.f;
@@ -2641,7 +2694,7 @@ __global__ void __launch_bounds__(32 * kPromptWarps, 1) prompt_dense_kernel(cons
             cp_commit();
         }
     }
-    if (mine) store_rows_u(L, r, j, lane, acc, L0, L1);
+    if (mine) store_rows_u(L, r, hb, lane, acc, L0, L1);
 }
 
 // Rows that select: CTA (row, key/value head j), split layout, chunks in order with the merge in registers (warp w
@@ -2683,12 +2736,12 @@ __device__ __forceinline__ void qk_half(uint32_t sk, int i, const QFrag& f, int 
 }
 
 // A selecting prompt row's u from warp w's merged accumulators (dims 64 w .. 64 w + 63 of key/value head j).
-__device__ __forceinline__ void store_sel_u(const Layer& L, int r, int j, int w, int lane, const float (&acc)[4][4],
+__device__ __forceinline__ void store_sel_u(const Layer& L, int r, int hb, int w, int lane, const float (&acc)[4][4],
                                             float L0, float L1) {
     const int g = lane >> 2, t = lane & 3;
 #pragma unroll
     for (int hh = 0; hh < 2; ++hh) {
-        const int h = 8 * j + 2 * t + hh;
+        const int h = HEAD0(hb) + 2 * t + hh;
         const float l = hh ? L1 : L0;
         const float* gate = L.q + (size_t)r * L.ld_q + 512 * h + kDim;
 #pragma unroll
@@ -2711,7 +2764,7 @@ __global__ void __launch_bounds__(32 * kSplitWarps) prompt_sel_kernel(const Laye
     __shared__ SplitShared sh;
     __shared__ long long s_off[2][kChunk];
     __shared__ long long s_eo[KV8 ? 2 : 1][kChunk];
-    const int r = blockIdx.x, j = blockIdx.y, tid = threadIdx.x, lane = tid & 31, w = tid >> 5;
+    const int r = blockIdx.x, hb = blockIdx.y, j = KV_OF(hb), tid = threadIdx.x, lane = tid & 31, w = tid >> 5;
     Row row;
     const bool found = find_row(L.slots, L.max_slots, r, row);
     pdl_wait();
@@ -2736,7 +2789,7 @@ __global__ void __launch_bounds__(32 * kSplitWarps) prompt_sel_kernel(const Laye
         land_khalf(st, sA, tid);
         issue_khalf(st, L, s_off[0], s_eo[0], min(kChunk, ncells), 1, tid);
         QFrag f;
-        load_qfrag(L.qn + ((size_t)r * kHeads + 8 * j) * kDim, lane, f);
+        load_qfrag(L.qn + ((size_t)r * kHeads + HEAD0(hb)) * kDim, lane, f);
         float acc[4][4];
 #pragma unroll
         for (int m = 0; m < 4; ++m) acc[m][0] = acc[m][1] = acc[m][2] = acc[m][3] = 0.f;
@@ -2810,7 +2863,7 @@ __global__ void __launch_bounds__(32 * kSplitWarps) prompt_sel_kernel(const Laye
             }
             __syncthreads();   // KA(z + 1) in A; B and the exchange buffers free
         }
-        store_sel_u(L, r, j, w, lane, acc, L0, L1);
+        store_sel_u(L, r, hb, w, lane, acc, L0, L1);
         return;
     }
     load_k_half(sA, L, s_off[0], min(kChunk, ncells), 0, tid);
@@ -2818,7 +2871,7 @@ __global__ void __launch_bounds__(32 * kSplitWarps) prompt_sel_kernel(const Laye
     load_k_half(sB, L, s_off[0], min(kChunk, ncells), 1, tid);
     cp_commit();
     QFrag f;
-    load_qfrag(L.qn + ((size_t)r * kHeads + 8 * j) * kDim, lane, f);
+    load_qfrag(L.qn + ((size_t)r * kHeads + HEAD0(hb)) * kDim, lane, f);
     float acc[4][4];
 #pragma unroll
     for (int m = 0; m < 4; ++m) acc[m][0] = acc[m][1] = acc[m][2] = acc[m][3] = 0.f;
@@ -2894,7 +2947,7 @@ __global__ void __launch_bounds__(32 * kSplitWarps) prompt_sel_kernel(const Laye
         if (next) load_k_half(sB, L, s_off[(z + 1) & 1], nn, 1, tid);
         cp_commit();
     }
-    store_sel_u(L, r, j, w, lane, acc, L0, L1);
+    store_sel_u(L, r, hb, w, lane, acc, L0, L1);
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -3069,12 +3122,12 @@ __device__ __forceinline__ void pv8(const uint8_t* sp, const uint4& pp, int w, i
 // instead of one 2- or 4-byte access per value 32 bytes apart (8 requests per sector; 2026-12-16). The values and
 // their roundings are store_u's. Alignment: d0 is a multiple of 8, and every caller's ld_q, ld_out and ld_out16 is a
 // multiple of 8 (12,352 / 8,192 / 9,856 and 4,096) on buffers aligned to 256 bytes.
-__device__ __forceinline__ void store_sel8_u(const Layer& L, int r, int j, int w, int lane, const float (&acc)[4][4],
+__device__ __forceinline__ void store_sel8_u(const Layer& L, int r, int hb, int w, int lane, const float (&acc)[4][4],
                                              float L0, float L1) {
     const int g = lane >> 2, t = lane & 3, d0 = 64 * w + 8 * g;
 #pragma unroll
     for (int hh = 0; hh < 2; ++hh) {
-        const int h = 8 * j + 2 * t + hh;
+        const int h = HEAD0(hb) + 2 * t + hh;
         const float l = hh ? L1 : L0;
         const float4* gp = reinterpret_cast<const float4*>(L.q + (size_t)r * L.ld_q + 512 * h + kDim + d0);
         const float4 ga = gp[0], gb = gp[1];
@@ -3121,7 +3174,7 @@ __global__ void __launch_bounds__(32 * kSplitWarps, kSel8Ctas) prompt_sel8_kerne
     __shared__ Sel8Shared sh;
     __shared__ long long s_off[3][kChunk];
     __shared__ long long s_eo[3][kChunk];
-    const int r = blockIdx.x, j = blockIdx.y, tid = threadIdx.x, lane = tid & 31, w = tid >> 5, t = lane & 3;
+    const int r = blockIdx.x, hb = blockIdx.y, j = KV_OF(hb), tid = threadIdx.x, lane = tid & 31, w = tid >> 5, t = lane & 3;
     Row row;
     const bool found = find_row(L.slots, L.max_slots, r, row);
     pdl_wait();
@@ -3184,8 +3237,8 @@ __global__ void __launch_bounds__(32 * kSplitWarps, kSel8Ctas) prompt_sel8_kerne
         __syncwarp();
     };
     std::conditional_t<A16, QFrag16, QFrag> f;
-    if constexpr (A16) load_qfrag16(L.qn + ((size_t)r * kHeads + 8 * j) * kDim, lane, f);
-    else load_qfrag(L.qn + ((size_t)r * kHeads + 8 * j) * kDim, lane, f);
+    if constexpr (A16) load_qfrag16(L.qn + ((size_t)r * kHeads + HEAD0(hb)) * kDim, lane, f);
+    else load_qfrag(L.qn + ((size_t)r * kHeads + HEAD0(hb)) * kDim, lane, f);
     const uint32_t selA = 0x7540u + 2 * (t & 1), selB = selA + 1;
     issue(0, 0, 0, 0);
     issue(0, 1, 0, 1);
@@ -3288,7 +3341,7 @@ __global__ void __launch_bounds__(32 * kSplitWarps, kSel8Ctas) prompt_sel8_kerne
             acc[m][3] = merge_one(acc[m][3], o[m][3], a1, b1);
         }
     }
-    store_sel8_u(L, r, j, w, lane, acc, L0, L1);
+    store_sel8_u(L, r, hb, w, lane, acc, L0, L1);
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -3300,7 +3353,7 @@ __global__ void __launch_bounds__(kIdxDim) commit_kernel(const Commit C) {
     // be written by accept earlier in the same graph: read only after the wait.
     const Slot* sp = C.slots + blockIdx.x;
     const int row0 = sp->row0, nrows = sp->nrows, n = sp->pos0, state = sp->state;
-    const int layer = blockIdx.y, d = threadIdx.x;
+    const int layer = C.first + blockIdx.y, d = threadIdx.x;
     pdl_wait();
     if (nrows <= 0) return;
     const int n2 = n + sp->keep, take = sp->take - 1;   // take: the kept leaf's window row (position n + 1)
@@ -3357,16 +3410,22 @@ __global__ void __launch_bounds__(kIdxDim) commit_kernel(const Commit C) {
 
 template <class... P, class... A>
 cudaError_t launch(void (*kernel)(P...), dim3 grid, dim3 block, size_t smem, cudaStream_t s, bool pdl, A&&... args) {
+#if !FP4_SM80
     cudaLaunchAttribute attr[1];
     attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
     attr[0].val.programmaticStreamSerializationAllowed = 1;
+#endif
     cudaLaunchConfig_t cfg{};
     cfg.gridDim = grid;
     cfg.blockDim = block;
     cfg.dynamicSmemBytes = smem;
     cfg.stream = s;
+#if FP4_SM80
+    (void)pdl;   // no programmatic dependent launch on 8.0 (src/gpu/sm80.cuh)
+#else
     cfg.attrs = pdl ? attr : nullptr;
     cfg.numAttrs = pdl ? 1 : 0;
+#endif
     return cudaLaunchKernelEx(&cfg, kernel, static_cast<A&&>(args)...);
 }
 
@@ -3382,6 +3441,10 @@ cudaError_t big_smem() {
             if (r == cudaSuccess)   // the most shared memory: 2 CTAs of 32 KB per SM (prompt 16-20% faster, measured)
                 r = cudaFuncSetAttribute(k, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
         }
+#if FP4_SM80
+        for (const void* k : {(const void*)pick_kernel<false>, (const void*)pick_kernel<true>})
+            if (r == cudaSuccess) r = cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sizeof(PickTail));
+#endif
         return r;
     }();
     return e;
@@ -3410,7 +3473,11 @@ int bound_form() {
     if (g_bound_form < 0) {
         const char* e = std::getenv("NIBBLER_BOUND_FORM");
         const int f = e ? std::atoi(e) : kBoundFormDefault;
+#if FP4_SM80
+        g_bound_form = f >= 0 && f <= kBoundFormDefault ? f : kBoundFormDefault;
+#else
         g_bound_form = f >= 0 && f <= 3 ? f : kBoundFormDefault;
+#endif
     }
     return g_bound_form;
 }
@@ -3446,7 +3513,7 @@ cudaError_t select(const Layer& L, int rows_cap, cudaStream_t s, bool pdl) {
 
 cudaError_t attend(const Layer& L, int rows_cap, cudaStream_t s, bool pdl) {
     if (const cudaError_t e = big_smem(); e != cudaSuccess) return e;
-    return launch(L.kv8 ? attend_kernel<true> : attend_kernel<false>, dim3(rows_cap, kKvHeads, kMaxChunks),
+    return launch(L.kv8 ? attend_kernel<true> : attend_kernel<false>, dim3(rows_cap, ATTEND_BLOCKS(L), kMaxChunks),
                   dim3(32 * kRowWarps), kChunkBytes / 2, s, pdl, L);
 }
 
@@ -3472,16 +3539,27 @@ cudaError_t prompt(const Layer& L, int rows_cap, int tile_rows, cudaStream_t s, 
     if (tile_rows <= 0 || rows_cap <= 0) return cudaErrorInvalidValue;
     cudaError_t e = big_smem();
     if (e == cudaSuccess) e = launch(prep_kernel, dim3(rows_cap), dim3(32 * kPrepWarps), 0, s, pdl, L, tile_rows);
+#if FP4_SM80
+    const int bf = bound_form();   // 0 or 1: forms 2 and 3 need mbarriers
+#else
     const int bf = bound_form() == 3 && L.kg16 == nullptr ? 2 : bound_form();
     if (e == cudaSuccess && bf == 3)   // up to 1,024 CTAs of 32 groups, a grid-stride loop beyond (1M: 8 per CTA)
         e = launch(kg16_kernel, dim3(L.ld_scores < 1024 * kBdBlock ? (L.ld_scores + kBdBlock - 1) / kBdBlock : 1024),
                    dim3(32 * kBdWarps), 0, s, pdl, L);
+#endif
     for (int t0 = 0; t0 < rows_cap && e == cudaSuccess; t0 += tile_rows) {
         const int nt = rows_cap - t0 < tile_rows ? rows_cap - t0 : tile_rows;
         // slices of the groups: about 2 CTAs per SM, and < 65,536 groups per slice (16-bit histogram counts)
         // (bound2's even slice edges add up to one group at each end: at most ceil(ld / ns) + 1 <= 65,535)
         const int nrb = (nt + kBdRows - 1) / kBdRows, ns0 = kBdCtas / nrb, ns1 = L.ld_scores / 65534 + 1;
         const int ns = ns0 > ns1 ? ns0 : ns1;
+#if FP4_SM80
+        e = launch(bf == 1 ? bound2_kernel<2> : bound_kernel,
+                   dim3(nrb, ns), dim3(32 * kBdWarps), 0, s, pdl, L, t0, t0 + nt);
+        if (e == cudaSuccess)
+            e = g_wave_min >= 0 ? launch(pick_kernel<true>, dim3(nt), dim3(kSelThreads), sizeof(PickTail), s, pdl, L, t0, g_wave_min)
+                                : launch(pick_kernel<false>, dim3(nt), dim3(kSelThreads), sizeof(PickTail), s, pdl, L, t0, 0);
+#else
         e = launch(bf == 3   ? bound2_kernel<3, true>
                    : bf == 2 ? bound2_kernel<3>
                    : bf == 1 ? bound2_kernel<2>
@@ -3490,10 +3568,11 @@ cudaError_t prompt(const Layer& L, int rows_cap, int tile_rows, cudaStream_t s, 
         if (e == cudaSuccess)
             e = g_wave_min >= 0 ? launch(pick_kernel<true>, dim3(nt), dim3(kSelThreads), 0, s, pdl, L, t0, g_wave_min)
                                 : launch(pick_kernel<false>, dim3(nt), dim3(kSelThreads), 0, s, pdl, L, t0, 0);
+#endif
     }
     if (e == cudaSuccess)
         e = launch(L.kv8 ? prompt_dense_kernel<true> : prompt_dense_kernel<false>,
-                   dim3((rows_cap + kPromptWarps - 1) / kPromptWarps, kKvHeads), dim3(32 * kPromptWarps), kChunkBytes, s,
+                   dim3((rows_cap + kPromptWarps - 1) / kPromptWarps, kHeadBlocks), dim3(32 * kPromptWarps), kChunkBytes, s,
                    pdl, L);
     if (e == cudaSuccess) e = prompt_sel(L, rows_cap, s, pdl);
     return e;
@@ -3502,10 +3581,10 @@ cudaError_t prompt(const Layer& L, int rows_cap, int tile_rows, cudaStream_t s, 
 cudaError_t prompt_sel(const Layer& L, int rows_cap, cudaStream_t s, bool pdl) {
     if (const cudaError_t e = big_smem(); e != cudaSuccess) return e;
     if (L.kv8 && L.a16)   // prompt_a16 (only prompt_sel8 has the A16 form; NIBBLER_SEL8=old does not apply)
-        return launch(prompt_sel8_kernel<true>, dim3(rows_cap, kKvHeads), dim3(32 * kSplitWarps), kSel8Smem, s, pdl, L);
+        return launch(prompt_sel8_kernel<true>, dim3(rows_cap, kHeadBlocks), dim3(32 * kSplitWarps), kSel8Smem, s, pdl, L);
     if (L.kv8 && !sel8_old())
-        return launch(prompt_sel8_kernel<false>, dim3(rows_cap, kKvHeads), dim3(32 * kSplitWarps), kSel8Smem, s, pdl, L);
-    return launch(L.kv8 ? prompt_sel_kernel<true> : prompt_sel_kernel<false>, dim3(rows_cap, kKvHeads),
+        return launch(prompt_sel8_kernel<false>, dim3(rows_cap, kHeadBlocks), dim3(32 * kSplitWarps), kSel8Smem, s, pdl, L);
+    return launch(L.kv8 ? prompt_sel_kernel<true> : prompt_sel_kernel<false>, dim3(rows_cap, kHeadBlocks),
                   dim3(32 * kSplitWarps), kChunkBytes / 2, s, pdl, L);
 }
 
@@ -3515,15 +3594,21 @@ cudaError_t bound16(const Layer& L, int rows_cap, cudaStream_t s, bool pdl) {
 }
 
 cudaError_t pick(const Layer& L, int rows_cap, cudaStream_t s, bool pdl) {
+#if FP4_SM80
+    if (const cudaError_t e = big_smem(); e != cudaSuccess) return e;
+    return g_wave_min >= 0 ? launch(pick_kernel<true>, dim3(rows_cap), dim3(kSelThreads), sizeof(PickTail), s, pdl, L, 0, g_wave_min)
+                           : launch(pick_kernel<false>, dim3(rows_cap), dim3(kSelThreads), sizeof(PickTail), s, pdl, L, 0, 0);
+#else
     return g_wave_min >= 0 ? launch(pick_kernel<true>, dim3(rows_cap), dim3(kSelThreads), 0, s, pdl, L, 0, g_wave_min)
                            : launch(pick_kernel<false>, dim3(rows_cap), dim3(kSelThreads), 0, s, pdl, L, 0, 0);
+#endif
 }
 
 void set_pick_wave_min(int groups) { g_wave_min = groups; }
 void set_bound_form(int form) { g_bound_form = form; }
 
 cudaError_t commit(const Commit& C, cudaStream_t s, bool pdl) {
-    return launch(commit_kernel, dim3(C.max_slots, kLayers), dim3(kIdxDim), 0, s, pdl, C);
+    return launch(commit_kernel, dim3(C.max_slots, C.count), dim3(kIdxDim), 0, s, pdl, C);
 }
 
 }   // namespace fp4::qsa

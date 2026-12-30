@@ -213,6 +213,10 @@ struct Settings {
                                     // every this many tokens of a read and where a prompt leaves the cached prefix, so
                                     // a new question about the same long document resumes near its end (0 off);
                                     // -1: NIBBLER_SNAP_STRIDE, else off
+#if FP4_FLASH_NEXT
+    int small_kv = -1;              // CoreOptions::small_kv: 0 = off
+    double experts_card = -1;       // CoreOptions::experts_card: -1 auto, -2 all on the card, else GiB
+#endif
     double host_cache_gib = -1;     // the conversation cache's host tier (CoreOptions::host_cache_gib): GiB of pinned
                                     // Windows RAM for conversations evicted from the GPU pool, copied back instead of
                                     // read again, same tokens (2026-12-17); 0 off; -1: NIBBLER_HOST_CACHE_GIB, else off

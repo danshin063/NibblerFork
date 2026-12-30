@@ -1,5 +1,5 @@
 // fragment.h - the load-time layout of NVFP4 matrices for K3 (design F1, lab/mma "fragment order", lab/stream K3).
-// Usable from host C++ and from CUDA. A matrix has R rows (outputs) and K columns (inputs); R % 16 == 0, K % 256 == 0.
+// Usable from host C++ and from CUDA. A matrix has R rows (outputs) and K columns (inputs); R % 16 == 0, K % 64 == 0.
 //
 // Codes (stored: u8 [R][K/2], value 2j in the low nibble of byte j). A tile is 16 rows, a step 64 columns. In
 // fragment order tile `tile`, step `s` is 512 contiguous bytes, and lane l = 4g + t (g = l >> 2, t = l & 3) owns the
@@ -14,7 +14,9 @@
 // (g, lo) of quad q is 16 bytes = the words of steps 4q..4q+3, so one 16-byte load serves 4 steps (lanes t = 0, 1
 // load the same entry). Quad (tile, q) is 256 contiguous bytes:
 //   address = ((tile * (K/256) + q) * 16 + 2 g + lo) * 16 + 4 (s & 3) + byte,  byte = 2 * (row is g+8) + (block >= 2)
-// Both layouts are permutations of the stored bytes: same size, one copy (AGENTS: one copy of every weight).
+// With K % 256 != 0 (Qwen3.8-Flash-Next's down_proj: K = 640, 10 steps) the last quad of a tile is only part filled: a tile
+// has ceil(K/256) quads, its unused bytes are never written. frag_scale_bytes() is the size with them.
+// Both layouts are permutations of the stored bytes: same size (but for those unused bytes), one copy (AGENTS: one copy of every weight).
 // The routed experts' gate (rows 0-511) and up (rows 512-1023) are stored back to back, which is exactly the
 // fragment order of the fused 1024 x 2048 gate_up matrix: one K3 product per expert for both.
 #pragma once
@@ -40,7 +42,10 @@ FP4_HD constexpr uint64_t frag_code_word(uint32_t row, uint32_t cb, uint32_t K) 
 FP4_HD constexpr uint64_t frag_scale_byte(uint32_t row, uint32_t blk, uint32_t K) {
     const uint32_t s = blk >> 2, jj = blk & 3, lo = jj & 1, half = jj >> 1;
     const uint32_t rr = row & 15, g = rr & 7, hi = rr >> 3, tile = row >> 4;
-    return ((static_cast<uint64_t>(tile) * (K >> 8) + (s >> 2)) * 16 + 2 * g + lo) * 16 + 4 * (s & 3) + 2 * hi + half;
+    return ((static_cast<uint64_t>(tile) * ((K + 255) >> 8) + (s >> 2)) * 16 + 2 * g + lo) * 16 + 4 * (s & 3) + 2 * hi + half;
 }
+
+// Bytes of the scales of an R x K matrix in this layout.
+FP4_HD constexpr uint64_t frag_scale_bytes(uint64_t R, uint32_t K) { return (R >> 4) * ((K + 255) >> 8) * 256; }
 
 }  // namespace fp4::load

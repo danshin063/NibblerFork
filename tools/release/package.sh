@@ -1,5 +1,6 @@
 #!/bin/bash
-# package.sh - makes the Linux release for the DGX Spark: a staging folder and Nibbler-<version>-linux-arm64.tar.gz
+# package.sh - makes the Linux release for the GPU of the build: a staging folder and Nibbler-<version>-linux-x86_64.tar.gz
+# (cmp170hx) or Nibbler-<version>-linux-arm64.tar.gz (spark)
 # with bin/nibbler from a build, the installer (install.sh, uninstall.sh, models.json), the start and stop scripts,
 # spark-check.py (the first-run check, docs/linux-spark-tests.md),
 # the licenses, INSTALL.txt, package.json and SHA256SUMS. It refuses a program that needs a shared library which is
@@ -53,7 +54,13 @@ if [ -z "$version" ]; then
 fi
 [ -n "$version" ] || fail 'No version: src/server/server.h has no kVersion (--version).'
 out=${out:-$build_root/release}
-name=Nibbler-$version-linux-arm64
+gpu=$(sed -n 's/^NIBBLER_GPU:[A-Z]*=//p' "$bd/CMakeCache.txt" 2> /dev/null | head -n 1)
+case ${gpu:=cmp170hx} in
+    cmp170hx) platform=linux-x86_64 machine=X86-64 loader='ld-linux-x86-64\.so\.2' ;;
+    spark) platform=linux-arm64 machine=AArch64 loader='ld-linux-aarch64\.so\.1' ;;
+    *) fail "the build is for '$gpu': not a GPU this script knows" ;;
+esac
+name=Nibbler-$version-$platform
 stage=$out/$name
 archive=$stage.tar.gz
 say "Packaging $exe as $name"
@@ -81,12 +88,12 @@ fi
 for address in $(hostname -I 2> /dev/null || true); do add_word "$address"; done
 # Finds the words. "bin <file>": in a program's bytes, with the text around each. "text <folder>": in the lines of
 # the package's text files. Public names that hold a private word (the GitHub and Hugging Face accounts of the
-# public repositories) are ignored in exactly this spelling, and so is the copyright line of LICENSE.
+# public repositories) are ignored in exactly this spelling, and so are the copyright lines of LICENSE.
 SCAN=$(cat <<'PYEOF'
 import os, re, sys
 mode, target, allowed = sys.argv[1], sys.argv[2], sys.argv[3]
 words = sorted({w for w in sys.argv[4:] if w})
-public = ('HelgeMagnusKeck', 'HelgeKeck')
+public = ('HelgeMagnusKeck', 'HelgeKeck', 'danshin063')
 rx = re.compile('|'.join([re.escape(w) for w in words] + [r'192\.168\.\d']), re.I)
 hits = []
 if mode == 'bin':
@@ -107,13 +114,13 @@ else:
             for n, line in enumerate(lines, 1):
                 l = line
                 for p in public: l = l.replace(p, '<public>')
-                if rx.search(l) and not (name == 'LICENSE' and line.strip() == allowed):
+                if rx.search(l) and not (name == 'LICENSE' and line.strip() in allowed.split('\n')):
                     hits.append('%s:%d: %s' % (os.path.normpath(os.path.join(rel, name)), n, line.strip()))
 print(len(hits))
 for h in hits[:20]: print(h)
 PYEOF
 )
-allowed=$(grep -m 1 '^Copyright' "$root/LICENSE" || true)
+allowed=$(grep '^Copyright' "$root/LICENSE" || true)
 scan() { python3 -I -c "$SCAN" "$1" "$2" "$allowed" "${words[@]}"; }
 
 # ---- The staging folder ---------------------------------------------------------------------------------------------
@@ -150,19 +157,19 @@ fi
 # - libcuda.so.1: the NVIDIA driver's (install.sh checks for the driver).
 # Anything else stops the package: nibbler would not start on another machine. The C++ runtime and CUDA's own runtime
 # are linked in (the root CMakeLists.txt), so libstdc++ or a libcudart here means a build that is not a release's.
-allowed_libs='^(libc\.so\.6|libm\.so\.6|libdl\.so\.2|libpthread\.so\.0|librt\.so\.1|libresolv\.so\.2|libutil\.so\.1|ld-linux-aarch64\.so\.1|libcurl\.so\.4|libcuda\.so\.1)$'
+allowed_libs='^(libc\.so\.6|libm\.so\.6|libdl\.so\.2|libpthread\.so\.0|librt\.so\.1|libresolv\.so\.2|libutil\.so\.1|'"$loader"'|libcurl\.so\.4|libcuda\.so\.1)$'
 command -v readelf > /dev/null 2>&1 || fail 'readelf not found (binutils): the libraries nibbler needs cannot be checked.'
-readelf -h "$exe" 2> /dev/null | grep -q 'Machine:.*AArch64' || fail "$exe is not a program for aarch64."
+readelf -h "$exe" 2> /dev/null | grep "Machine:.*$machine" > /dev/null || fail "$exe is not a program for $machine."
 needed=$(readelf -d "$exe" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p')
 say "  nibbler needs: $(echo $needed | sed 's/ /, /g')"
 lacking=$(printf '%s\n' "$needed" | grep -Ev "$allowed_libs" || true)
 if [ -n "$lacking" ]; then
     fail "  nibbler needs shared libraries that are neither the base system's nor the GPU driver's: $(echo $lacking | sed 's/ /, /g'). Build it with tools/release/build-release.sh."
 fi
-if readelf -d "$exe" | grep -Eq '\((RPATH|RUNPATH)\)'; then
+if readelf -d "$exe" | grep -E '\((RPATH|RUNPATH)\)' > /dev/null; then
     fail '  nibbler has a library search path of its own (RPATH/RUNPATH): it names a folder of the build machine.'
 fi
-if ldd "$exe" 2>&1 | grep -q 'not found'; then
+if ldd "$exe" 2>&1 | grep 'not found' > /dev/null; then
     fail "  a library nibbler needs is not on this machine: $(ldd "$exe" 2>&1 | grep 'not found' | tr -s ' \t\n' ' ')"
 fi
 # The newest glibc a symbol of nibbler asks for: install.sh checks the machine has it (package.json's glibc)
@@ -200,6 +207,7 @@ cat > "$stage/package.json" <<EOF
   "build": "$(basename "$bd")",
   "glibc": "$glibc",
   "cuda": "$cuda",
+  "gpu": "$gpu",
   "bin": ["nibbler"]
 }
 EOF

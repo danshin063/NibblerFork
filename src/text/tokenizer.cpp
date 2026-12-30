@@ -276,7 +276,12 @@ bool Tokenizer::load(std::string_view model_dir, std::string* error) {
     if (!dir.empty() && dir.back() != '/' && dir.back() != '\\') dir.push_back('/');
 
     std::vector<char> file;
+#if FP4_FLASH_NEXT
+    // The vocabulary is Qwen4's, token for token; NVIDIA's copy of Flash-Next does not bring the ranks in this form
+    if (!read_file(dir + "tiktoken.model", file, error) && !read_file(dir + "../qwen4-nvfp4/tiktoken.model", file, error)) return false;
+#else
     if (!read_file(dir + "tiktoken.model", file, error)) return false;
+#endif
 
     // tiktoken.model: one "base64(token bytes) rank" line per token; the ranks are 0, 1, 2, ... in order and are
     // the token ids. Lines end with \n or \r\n; empty lines are skipped (tiktoken's loader does both).

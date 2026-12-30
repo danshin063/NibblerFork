@@ -36,10 +36,23 @@ struct LoadOptions {
     // Windows' RAM (a 64 GB machine: about half of it). Only kernels read them, through Region::ptr, so the place
     // changes no reader; there is still one copy.
     bool tables_device = false;
+    // The routed experts as one block each (kern::kMoeExpertBytes: gate+up codes, rows interleaved as src/kern/moe reads them,
+    // gate+up scales, down codes, down scales) instead of regions of codes and scales that the engine rearranges. Expert i = layer *
+    // experts + e goes to block spot[i].block of the card's region or of the pinned one; no spots: all on the card in order.
+    // Qwen3.8-Flash-Next, whose experts need not fit on the card (src/engine/expertplan.h, expertmove.h).
+    struct Spot {
+        bool card = true;
+        uint32_t block = 0;
+    };
+    bool expert_blocks = false;
+    bool mtp = false;   // with expert_blocks: load the MTP block too, if the checkpoint has it (LoadPlan::mtp says so)
+    std::vector<Spot> spot;
+    uint32_t card_blocks = 0, ram_blocks = 0;   // with the spare ones; used with spots
 };
 
 enum class Where : uint8_t { device, mapped, skip };
-enum class Layout : uint8_t { as_stored, fp4_codes, fp4_scales };
+// _gate, _up: rows of one half of a fused gate+up matrix (row 8 t + r of the half is fused row 16 t + r, the up half 8 later)
+enum class Layout : uint8_t { as_stored, fp4_codes, fp4_scales, fp4_codes_gate, fp4_codes_up, fp4_scales_gate, fp4_scales_up };
 
 // A destination: one piece of the device block, or one mapped allocation.
 struct Region {
@@ -96,6 +109,10 @@ public:
     uint32_t ngram_region = UINT32_MAX, embedding_region = UINT32_MAX;
     uint32_t expert_codes = UINT32_MAX, expert_scales = UINT32_MAX, expert_scale2 = UINT32_MAX,
              expert_input_scale = UINT32_MAX;
+    uint32_t expert_card = UINT32_MAX, expert_ram = UINT32_MAX;   // LoadOptions::expert_blocks
+    uint64_t expert_block_bytes = 0;
+    bool mtp = false;                // the MTP block's dense weights are placed, its experts have places behind the model's (spot, blocks)
+    std::string mtp_why;             // why not, when LoadOptions::mtp asked for it
 
     uint64_t device_bytes() const;   // the device block the weights need (regions with their alignment)
     uint64_t mapped_bytes() const;   // mapped regions (without the loader's own ring)

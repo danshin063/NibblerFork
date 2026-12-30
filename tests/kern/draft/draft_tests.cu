@@ -332,8 +332,16 @@ int run_checks(Gpu& G, const fix::Fixture& fx, Checks& ck) {
         // A cell may differ from the reference by one BF16 step of the larger of the two values (a rounding boundary
         // between the truncating f32 product and the float64 one), or, for values near zero, by the product's own
         // error: 1e-3 of the head's RMS.
+#if FP4_SM80
+        // A few cells may be further off. c is a BF16 product input, and the 5e-7 the f32 sums move it put about 25 of its
+        // 323,584 values on the next BF16 step; that shifts a whole row of K and V a little. Recomputed on a CPU with c
+        // moved at random by as much (24 runs): 0 to 51 such cells, at most 2.5e-3 of the head's RMS.
+        size_t exact = 0, total = 0, near = 0, bad = 0;
+        double worst = 0, worst_bad = 0;
+#else
         size_t exact = 0, total = 0, near = 0, bad = 0;
         double worst = 0;
+#endif
         int tags_ok = 0;
         for (int t = 0; t < T; ++t) {
             tags_ok += tag[t] == t;
@@ -356,15 +364,26 @@ int run_checks(Gpu& G, const fix::Fixture& fx, Checks& ck) {
                             worst = std::max(worst, d / rms);
                             if (d <= step * 1.0000001) ++near;
                             else if (d <= 1e-3 * rms) ++near;
+#if FP4_SM80
+                            else ++bad, worst_bad = std::max(worst_bad, d / rms);
+#else
                             else ++bad;
+#endif
                         }
                     }
         }
         ck.check(tags_ok == T, "commit of %d real positions (groups of 32): tags %d/%d", T, tags_ok, T);
+#if FP4_SM80
+        ck.check(bad <= total / 4000 && worst_bad <= 5e-3,
+                 "ring cells against the reference (BF16): %zu of %zu bit-equal, %zu one BF16 step or < 1e-3 of the head "
+                 "RMS apart, %zu further (bound %zu) by at most %.1e (bound 5e-3); largest diff %.1e of the head RMS",
+                 exact, total, near, bad, total / 4000, worst_bad, worst);
+#else
         ck.check(bad == 0,
                  "ring cells against the reference (BF16): %zu of %zu bit-equal, %zu one BF16 step or < 1e-3 of the head "
                  "RMS apart, %zu further; largest diff %.1e of the head RMS",
                  exact, total, near, bad, worst);
+#endif
         const DraftDebug d = draft_debug(G.scratch, G.m.scratch_slots);
         const int last0 = (T - 1) / 32 * 32;
         auto c = fix::to_host(d.commit_c, size_t(T - last0) * 2048);
@@ -786,7 +805,11 @@ void run_rows(Checks& ck, bool speed_only) {
                   {"gate|up 12288x2048", 12288, 2048}, {"down 2048x6144", 2048, 6144}, {"fc 2048x10240", 2048, 10240},
                   {"screen 248320x2048", 248320, 2048}};
     cudaStream_t st;
+#if FP4_SM80
+    CK(cudaStreamCreate(&st));   // blocking: waits for the plain cudaMemcpy / cudaMemset calls
+#else
     CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+#endif
     const int Rmax = kDraftRowsMax;
     uint16_t* x;
     float *y, *yr, *part;
@@ -906,12 +929,20 @@ void run_rows(Checks& ck, bool speed_only) {
 // in order; then its time at 7 / 28 / 112 rows of 131,072 (median of graphs of 8 calls).
 void run_hotsel(Checks& ck) {
     cudaStream_t st;
+#if FP4_SM80
+    CK(cudaStreamCreate(&st));   // blocking: waits for the plain cudaMemcpy / cudaMemset calls
+#else
     CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+#endif
     const int Tmax = 247936, Rmax = 112;
     float* z;
     int *sid, *hot, *nr;
     CK(cudaMalloc(&z, size_t(Rmax) * Tmax * 4));
     CK(cudaMalloc(&sid, Rmax * kDraftScreenK * 4));
+#if FP4_SM80
+    void* work;
+    CK(cudaMalloc(&work, draft_hot_work_bytes(Rmax)));
+#endif
     CK(cudaMalloc(&hot, Tmax * 4));
     CK(cudaMalloc(&nr, 4));
     std::vector<int> hh(Tmax);
@@ -948,7 +979,11 @@ void run_hotsel(Checks& ck) {
         for (int live : {R, R - 2}) {
             CK(cudaMemcpyAsync(nr, &live, 4, cudaMemcpyHostToDevice, st));
             CK(cudaMemsetAsync(sid, 0xFF, Rmax * kDraftScreenK * 4, st));
+#if FP4_SM80
+            CK(draft_hot_select(z, T, R, nr, hot, sid, work, st));
+#else
             CK(draft_hot_select(z, T, R, nr, hot, sid, st));
+#endif
             CK(cudaStreamSynchronize(st));
             std::vector<int> got = fix::to_host(sid, size_t(R) * kDraftScreenK);
             std::vector<int> idx(T);
@@ -980,7 +1015,11 @@ void run_hotsel(Checks& ck) {
         cudaGraph_t gr;
         cudaGraphExec_t ge;
         CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal));
+#if FP4_SM80
+        for (int r = 0; r < 8; ++r) CK(draft_hot_select(z, 131072, R, nr, hot, sid, work, st));
+#else
         for (int r = 0; r < 8; ++r) CK(draft_hot_select(z, 131072, R, nr, hot, sid, st));
+#endif
         CK(cudaStreamEndCapture(st, &gr));
         CK(cudaGraphInstantiate(&ge, gr, 0));
         const auto [best, med] = fix::time_ms([&] { CK(cudaGraphLaunch(ge, st)); }, 7, st);
@@ -1074,7 +1113,11 @@ int main(int argc, char** argv) {
     CK(cudaMalloc(&G.rings.kv, kDraftRingKvBytes * 4));
     CK(cudaMalloc(&G.rings.tag, kDraftRingTagBytes * 4));
     CK(cudaMalloc(&G.scratch, draft_scratch_bytes(kDraftMaxSlots)));
+#if FP4_SM80
+    CK(cudaStreamCreate(&G.st));   // blocking: waits for the plain cudaMemcpy / cudaMemset calls
+#else
     CK(cudaStreamCreateWithFlags(&G.st, cudaStreamNonBlocking));
+#endif
     CK(cudaMalloc(&G.slots, sizeof(DraftSlot) * kDraftMaxSlots));
     CK(cudaMalloc(&G.crows, sizeof(DraftCommitRow) * kDraftMaxCommit));
     CK(cudaMalloc(&G.ring_end, 16));

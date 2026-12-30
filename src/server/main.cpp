@@ -23,6 +23,9 @@
 #include <memory>
 #include <string>
 
+#if FP4_FLASH_NEXT
+#include "src/engine/expertplan.h"
+#endif
 #include "src/json/writer.h"
 #include "src/model/paths.h"
 #include "src/server/fake_engine.h"
@@ -176,11 +179,21 @@ void usage() {
         "                         N rows (0 off, 64, 128; default off): with 128 rewrites and edits 8-61 %% faster,\n"
         "                         new code, tests and thinking unchanged (2026-12-17); greedy output the same,\n"
         "                         sampled output distributed the same; +0.6 GB GPU memory\n"
+#if FP4_SM80 && !FP4_FLASH_NEXT
+        "                         on this card the default is 128: edits 22 %% faster (2026-12-23)\n"
+#endif
         "  --snap-stride N        long prompts also keep a snapshot every N tokens (whole prompt chunks) and where\n"
         "                         they leave the cached prefix: a new conversation about the same long document\n"
         "                         resumes near its end (104K-token document, new question: 15.5 s -> 0.9 s, a third\n"
         "                         question 0.03 s); 0 off (default); reads give the same tokens on and off (a\n"
         "                         resumed read rounds like any cache hit); no extra GPU memory\n"
+#if FP4_FLASH_NEXT
+        "  --experts-card X       routed experts on the card: auto (what is free after everything else; default), all, or GiB;\n"
+        "                         the others are read from RAM over PCIe, which is slower\n"
+        "  --small-kv 0|1         1 (default): the conversation cache takes 2 GiB of the card instead of 4 and the room goes to\n"
+        "                         experts (code +5 %%, edits +8 %%); conversations it drops wait in 8 GiB of RAM. 0: 4 GiB, for\n"
+        "                         several long conversations at the same time. --kv-gib N sets the size itself\n"
+#endif
         "  --host-cache-gib N     keep conversations the GPU cache evicts in N GiB of " FP4_HOST_RAM " (pinned, taken at\n"
         "                         start; 0 off, the default): a later turn copies them back instead of reading the\n"
         "                         whole prompt again (47K tokens: 72 ms to the first token instead of 6.3 s, 120K:\n"
@@ -240,6 +253,10 @@ int main(int argc, char** argv) {
     int prompt_k4x2 = -1;       // --prompt-k4x2 1, --no-prompt-k4x2 0, -1: the engine's default (on)
     bool prompt_a16 = false;    // --prompt-a16
     int copy_wide = -1;         // --copy-wide: -1 = the engine's default (off or NIBBLER_COPY_WIDE)
+#if FP4_FLASH_NEXT
+    double experts_card = -1;   // --experts-card
+    int small_kv = -1;          // --small-kv
+#endif
     double host_cache_gib = -1; // --host-cache-gib: -1 = the engine's default (off or NIBBLER_HOST_CACHE_GIB)
     bool qsa_key16 = false;     // --qsa-key16
     bool tables_gpu = false;    // --tables-gpu
@@ -272,6 +289,15 @@ int main(int argc, char** argv) {
         else if (a == "--no-prompt-k4x2") prompt_k4x2 = 0;
         else if (a == "--prompt-a16") prompt_a16 = true;
         else if (a == "--copy-wide" && has) copy_wide = std::max(0, std::atoi(next().c_str()));
+#if FP4_FLASH_NEXT
+        else if (a == "--experts-card" && has) {
+            const std::string v = next();
+            if (!fp4::engine::parse_experts_card(v, experts_card)) return std::fprintf(stderr, "nibbler: --experts-card %s: auto, all or GiB\n", v.c_str()), 2;
+        }
+#endif
+#if FP4_FLASH_NEXT
+        else if (a == "--small-kv" && has) small_kv = next() == "0" ? 0 : 1;
+#endif
         else if (a == "--host-cache-gib" && has) host_cache_gib = std::max(0.0, std::atof(next().c_str()));
         else if (a == "--qsa-key16") qsa_key16 = true;
         else if (a == "--tables-gpu") tables_gpu = true;
@@ -343,6 +369,10 @@ int main(int argc, char** argv) {
         es.prompt_k8_min = prompt_k8_min;
         es.copy_wide = copy_wide;
         es.snap_stride = snap_stride;
+#if FP4_FLASH_NEXT
+        es.experts_card = experts_card;
+        es.small_kv = small_kv;
+#endif
         es.host_cache_gib = host_cache_gib;
         es.qsa_key16 = qsa_key16;
         es.tables_gpu = tables_gpu;

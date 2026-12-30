@@ -10,6 +10,18 @@ target_compile_definitions(engine_mrope_tests PRIVATE FP4_REPO_DIR="${CMAKE_SOUR
 add_executable(engine_memplan_tests memplan_tests.cpp)
 target_link_libraries(engine_memplan_tests PRIVATE fp4_engine_memplan)
 
+# engine_expertplan_tests: which experts go on the card and which into RAM (src/engine/expertplan.h). CPU only, no model.
+add_executable(engine_expertplan_tests expertplan_tests.cpp)
+target_link_libraries(engine_expertplan_tests PRIVATE fp4_engine_memplan)
+
+# engine_expertmove_tests: experts changing places between card and RAM by use (src/engine/expertmove.h). CPU only, no model.
+add_executable(engine_expertmove_tests expertmove_tests.cpp)
+target_link_libraries(engine_expertmove_tests PRIVATE fp4_engine_memplan)
+
+# engine_ctxstore_tests: conversations kept on the SSD (src/engine/ctxstore.h). CPU only, no model; with a folder it times that disk.
+add_executable(engine_ctxstore_tests ctxstore_tests.cpp)
+target_link_libraries(engine_ctxstore_tests PRIVATE fp4_engine_memplan)
+
 # engine_sha256_tests (Linux only): the Linux build's SHA-256 (src/engine/sha256_linux.h) on the standard's example
 # messages, every length and split against a plain C++ SHA-256, the speed; with a file name, that file's checksum.
 # CPU only, no model.

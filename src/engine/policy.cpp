@@ -16,9 +16,23 @@ struct Point {
     int rows;
     double ms;
 };
+#if FP4_FLASH_NEXT && FP4_SM80
+// Qwen3.8-Flash-Next on the CMP 170HX, experts in RAM computed by the CPU (compare of 2026-12-23, "windows by rows"; 7 MTP drafts take
+// about 1 ms each). A row costs twice what it does above, and a graph of the next size (8 -> 16 -> 32 rows) is a step of its own.
+constexpr Point kRound[] = {{1, 15.5},  {2, 17.0},  {3, 18.3},  {4, 19.5},  {5, 21.0},  {6, 22.0},  {7, 22.9}, {8, 23.8},
+                           {9, 27.5},  {11, 30.5}, {16, 38.0}, {17, 46.0}, {24, 58.0}, {32, 75.0}};
+constexpr double kDrafterMs = 7.0;
+#elif FP4_SM80
+// Qwen4-35B-A3B on the CMP 170HX, dense weights as in the checkpoint (report 20261223-162047, "rounds:"): half the times below, and rows
+// 17 to 32 cost little once the 32-row graph runs.
+constexpr Point kRound[] = {{1, 8.8},   {2, 9.65},  {3, 10.35}, {4, 10.95}, {5, 11.8},  {6, 12.3},  {7, 13.1}, {8, 13.5},
+                           {9, 14.9},  {12, 16.4}, {16, 18.2}, {17, 20.0}, {21, 22.8}, {24, 24.8}, {32, 28.8}};
+constexpr double kDrafterMs = 1.05;
+#else
 constexpr Point kRound[] = {{1, 20.4},  {2, 22.3},  {3, 23.4},  {4, 24.0},  {5, 24.6},  {6, 25.9},
                            {7, 26.8},  {8, 27.9},  {12, 30.5}, {16, 32.4}, {24, 40.9}, {32, 41.3}};
 constexpr double kDrafterMs = 2.0;
+#endif
 // Wide copy rounds: ms over the 32-row round of a 64- / 128-row bucket (RoundCost::ms; README "Wide copy rounds":
 // server rounds of the benchmark's edits and rewrites, 2026-12-17, with the head's screen once for all rows and the
 // K8 tiles from 33 rows: 32 rows 36 ms, 128 rows 76 ms, medians; 64 rows from Core::profile, 46.6 against 30.4 ms).
@@ -30,13 +44,19 @@ constexpr double kOffsetWeight = 0.15;      // EWMA weight of a new round's offs
 // Prior survival by the walk's share q (bin centre), worth kPriorWeight rounds; counts decay beyond kMemory.
 constexpr double kPriorWeight = 3.0;
 constexpr double kMemory = 96.0;
+// Flash-Next with DFlash 2 drafts (NIBBLER_FLASH_DRAFTER): one block of 8 rows per slot instead of up to 7 steps of the MTP block. An
+// estimate from Qwen4's block (0.94 ms), 1.6 times as large; RoundCost learns the rest from its rounds.
+double g_block_ms = 0;
+double block_ms(int slots, double table) { return g_block_ms > 0 ? g_block_ms * (1 + 0.25 * (slots - 1)) : table; }
 double prior_survival(double q) { return std::clamp(0.10 + 0.85 * q, 0.05, 0.95); }
 
 }  // namespace
 
+void set_drafter_ms(double ms) { g_block_ms = ms; }
+
 double RoundCost::prior(int rows, bool drafter) {
     constexpr int n = static_cast<int>(sizeof kRound / sizeof kRound[0]);
-    auto pick = [&](const Point& p) { return p.ms + (drafter ? kDrafterMs : 0.0); };
+    auto pick = [&](const Point& p) { return p.ms + (drafter ? block_ms(1, kDrafterMs) : 0.0); };
     if (rows <= kRound[0].rows) return pick(kRound[0]);
     for (int i = 1; i < n; ++i)
         if (rows <= kRound[i].rows) {
@@ -57,6 +77,29 @@ struct SlotRow {
     int count;
     double drafter;
 };
+#if FP4_FLASH_NEXT && FP4_SM80
+// 4 slots: measured as kRound (less the two drafts a round of several slots no longer makes); the others follow its shape.
+constexpr SlotRow kSlots[] = {
+    {2, {{2, 24.0}, {4, 28.0}, {8, 34.0}, {12, 39.0}, {16, 43.0}, {17, 51.0}, {24, 59.0}, {32, 73.0}}, 8, 4.0},
+    {3, {{3, 26.5}, {6, 32.0}, {8, 35.0}, {12, 39.5}, {16, 44.0}, {17, 52.0}, {24, 60.5}, {32, 74.0}}, 8, 4.5},
+    {4, {{4, 29.0}, {8, 36.0}, {12, 40.0}, {16, 45.0}, {17, 53.0}, {24, 62.0}, {32, 76.0}}, 7, 5.0},
+    {6, {{6, 33.0}, {8, 37.0}, {16, 47.0}, {17, 55.0}, {24, 64.0}, {32, 78.0}}, 6, 5.5},
+    {8, {{8, 40.0}, {16, 49.0}, {17, 57.0}, {24, 66.0}, {32, 80.0}}, 5, 6.0},
+    {12, {{12, 46.0}, {16, 51.0}, {17, 59.0}, {32, 83.0}}, 4, 7.0},
+    {16, {{16, 53.0}, {17, 61.0}, {32, 86.0}}, 3, 8.0},
+};
+#elif FP4_SM80
+// 2, 3 and 4 slots measured as kRound; the others follow their shape.
+constexpr SlotRow kSlots[] = {
+    {2, {{2, 10.8}, {4, 12.6}, {8, 14.4}, {9, 15.9}, {12, 17.3}, {16, 18.9}, {17, 21.0}, {32, 26.0}}, 8, 1.1},
+    {3, {{3, 11.8}, {8, 15.2}, {9, 16.6}, {12, 18.3}, {16, 19.3}, {17, 21.4}, {32, 26.2}}, 7, 1.2},
+    {4, {{4, 13.0}, {8, 15.6}, {10, 17.6}, {14, 19.2}, {16, 20.1}, {17, 23.4}, {24, 24.6}, {32, 26.2}}, 8, 1.3},
+    {6, {{6, 14.6}, {8, 16.0}, {9, 17.6}, {16, 20.9}, {17, 24.0}, {32, 27.0}}, 6, 1.5},
+    {8, {{8, 16.5}, {9, 18.2}, {16, 21.7}, {17, 24.6}, {32, 27.8}}, 5, 1.7},
+    {12, {{12, 21.0}, {16, 23.2}, {17, 25.8}, {32, 29.4}}, 4, 2.1},
+    {16, {{16, 24.7}, {17, 27.0}, {32, 31.0}}, 3, 2.5},
+};
+#else
 constexpr SlotRow kSlots[] = {
     {2, {{2, 22.9}, {4, 26.1}, {6, 27.8}, {8, 30.0}, {12, 33.5}, {16, 36.3}, {24, 41.8}, {32, 46.5}}, 8, 2.0},
     {3, {{3, 26.1}, {6, 30.3}, {9, 32.8}, {12, 35.5}, {18, 39.6}, {24, 44.1}}, 6, 2.5},
@@ -67,6 +110,7 @@ constexpr SlotRow kSlots[] = {
     {12, {{12, 42.4}, {24, 55.6}}, 2, 4.5},
     {16, {{16, 49.2}, {32, 63.5}}, 2, 5.5},
 };
+#endif
 double slot_row(const SlotRow& s, int rows, bool drafter) {
     const Point* p = s.at;
     const int n = s.count;
@@ -77,7 +121,7 @@ double slot_row(const SlotRow& s, int rows, bool drafter) {
         while (i < n - 1 && rows > p[i].rows) ++i;
         v = p[i - 1].ms + (rows - p[i - 1].rows) * (p[i].ms - p[i - 1].ms) / (p[i].rows - p[i - 1].rows);
     }
-    return drafter ? v : v - s.drafter;
+    return drafter ? v - s.drafter + block_ms(s.n, s.drafter) : v - s.drafter;
 }
 }  // namespace
 
@@ -252,6 +296,22 @@ int best_leaves(const AltCalibration& alt, const RoundCost& cost, bool sampled, 
         if (v > best) best = v, best_l = l;
     }
     return best_l;
+}
+
+bool worth_growing(std::span<const Grow> slots, double E, int R, int max_rows, const RoundCost& cost, bool drafter) {
+    Grow g[32];   // core.h kMaxWindowSlots
+    const size_t n = std::min(slots.size(), std::size(g));
+    std::copy_n(slots.begin(), n, g);
+    const double now = E / cost.ms(R, drafter);
+    while (R < max_rows) {
+        Grow* best = nullptr;
+        for (size_t i = 0; i < n; ++i)
+            if (g[i].left > 0 && g[i].chance > 0 && (!best || g[i].chance > best->chance)) best = &g[i];
+        if (!best) return false;
+        E += best->chance, best->chance *= best->keep, --best->left, ++R;
+        if (E / cost.ms(R, drafter) > now) return true;
+    }
+    return false;
 }
 
 }  // namespace fp4::engine

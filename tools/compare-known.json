@@ -1,0 +1,752 @@
+{
+ "about": "Results tools/compare.py takes instead of starting these servers again (COMPARE_FULL=1 measures them anew). From report nibbler-cmp-report-20261221-021552, CMP 170HX, 2026-12-21.",
+ "from": "2026-12-21",
+ "results": {
+  "Qwen4-35B-A3B": {
+   "llama plain": {
+    "errors": [],
+    "arithmetic": true,
+    "code": {
+     "tok_s": 79.02990486513475,
+     "runs": [
+      79.11856364818183,
+      79.07934653623568,
+      78.89217512029816
+     ],
+     "counted": true
+    },
+    "prose": {
+     "tok_s": 78.82071588991242,
+     "runs": [
+      78.87785065583061,
+      78.77209697323892,
+      78.81227233861743
+     ],
+     "counted": true
+    },
+    "russian": {
+     "tok_s": 78.44475387278672,
+     "runs": [
+      78.3012139975842,
+      78.47717422215189,
+      78.5563083396038
+     ],
+     "counted": true
+    },
+    "edit": {
+     "tok_s": 78.14755079269761,
+     "runs": [
+      78.0011697865769,
+      78.38056961851106,
+      78.06197423897191
+     ],
+     "counted": true
+    },
+    "four": {
+     "tok_s": 132.35110093771505,
+     "seconds": 16.74334391100274
+    },
+    "reading": {
+     "8000": {
+      "tokens": 10285,
+      "first_s": 3.045538045997091,
+      "tok_s": 3377.071586256527,
+      "right": true,
+      "next_first_s": 0.24100662500131875,
+      "next_right": true
+     }
+    },
+    "card_mib": 24874.0,
+    "watt": 159.83285714285714,
+    "start_s": 8.912922620773315,
+    "model": "/mnt/1tbm2ssd/NibblerModels/gguf/qwen4-nvfp4-11.gguf"
+   },
+   "llama drafts": {
+    "errors": [],
+    "arithmetic": true,
+    "code": {
+     "tok_s": 123.91744315259491,
+     "runs": [
+      135.00273270446837,
+      144.57805311872073,
+      101.15590708873826
+     ],
+     "counted": true
+    },
+    "prose": {
+     "tok_s": 69.05353452775162,
+     "runs": [
+      64.18006384863314,
+      71.93671036378574,
+      71.62152419140529
+     ],
+     "counted": true
+    },
+    "russian": {
+     "tok_s": 59.48479688437268,
+     "runs": [
+      55.60124736759702,
+      59.41825325395468,
+      64.0286795194658
+     ],
+     "counted": true
+    },
+    "edit": {
+     "tok_s": 261.1052361367229,
+     "runs": [
+      238.70249967744343,
+      294.9513204010956,
+      255.76003018231597
+     ],
+     "counted": true
+    },
+    "four": {
+     "tok_s": 161.40967937466016,
+     "seconds": 14.007834033000108
+    },
+    "reading": {
+     "2000": {
+      "tokens": 2608,
+      "first_s": 1.0363796289966558,
+      "tok_s": 2516.452395465229,
+      "right": true,
+      "next_first_s": 0.27935448000062024,
+      "next_right": true
+     },
+     "8000": {
+      "tokens": 7836,
+      "first_s": 2.2352720529961516,
+      "tok_s": 3505.613551378075,
+      "right": true,
+      "next_first_s": 0.3000571810043766,
+      "next_right": true
+     },
+     "32000": {
+      "tokens": 31768,
+      "first_s": 9.25235707500542,
+      "tok_s": 3433.503456737416,
+      "right": true,
+      "next_first_s": 0.30931983200571267,
+      "next_right": true
+     },
+     "64000": {
+      "tokens": 63914,
+      "first_s": 19.254274334998627,
+      "tok_s": 3319.4707257194877,
+      "right": true,
+      "next_first_s": 0.3607091349986149,
+      "next_right": true
+     }
+    },
+    "humaneval": {
+     "tasks": 164,
+     "lost": 0,
+     "seconds": 333.53215527534485,
+     "tokens": 66024,
+     "passed": 146,
+     "failed": {
+      "HumanEval/32": "plus raises OverflowError",
+      "HumanEval/39": "plus too slow",
+      "HumanEval/55": "plus raises ValueError",
+      "HumanEval/64": "base wrong answer",
+      "HumanEval/76": "plus wrong answer",
+      "HumanEval/91": "base wrong answer",
+      "HumanEval/92": "base wrong answer",
+      "HumanEval/99": "plus wrong answer",
+      "HumanEval/113": "base wrong answer",
+      "HumanEval/116": "base wrong answer",
+      "HumanEval/118": "base raises IndexError",
+      "HumanEval/120": "base wrong answer",
+      "HumanEval/132": "plus wrong answer",
+      "HumanEval/134": "base wrong answer",
+      "HumanEval/141": "plus wrong answer",
+      "HumanEval/145": "base wrong answer",
+      "HumanEval/151": "plus wrong answer",
+      "HumanEval/163": "does not load: KeyError"
+     }
+    },
+    "card_mib": 32974.0,
+    "watt": 138.177441860465,
+    "start_s": 10.112980842590332,
+    "model": "/mnt/1tbm2ssd/NibblerModels/gguf/qwen4-nvfp4-11.gguf"
+   },
+   "N saved plain": {
+    "errors": [],
+    "arithmetic": true,
+    "code": {
+     "tok_s": 101.28737683245281,
+     "runs": [
+      101.15305690419206,
+      100.2343753871486,
+      102.4103181573893
+     ],
+     "counted": true
+    },
+    "prose": {
+     "tok_s": 101.07529763212206,
+     "runs": [
+      102.55112464228885,
+      100.32418984039349,
+      100.3822258320416
+     ],
+     "counted": true
+    },
+    "russian": {
+     "tok_s": 101.15314524317814,
+     "runs": [
+      100.50909189420058,
+      100.39643601008997,
+      102.58368742733639
+     ],
+     "counted": true
+    },
+    "edit": {
+     "tok_s": 99.28258566937923,
+     "runs": [
+      99.29123876809803,
+      99.30607267649589,
+      99.25046226965004
+     ],
+     "counted": true
+    },
+    "four": {
+     "tok_s": 281.13469642598903,
+     "seconds": 8.53683316399838
+    },
+    "reading": {
+     "8000": {
+      "tokens": 10285,
+      "first_s": 2.547368084997288,
+      "tok_s": 4037.500532637375,
+      "right": true,
+      "next_first_s": 0.10336560400173767,
+      "next_right": true
+     }
+    },
+    "card_mib": 62484.0,
+    "watt": 141.98660000000004,
+    "start_s": 23.037898063659668,
+    "model": "qwen4-35b-a3b-nibbler"
+   },
+   "N saved": {
+    "errors": [],
+    "arithmetic": true,
+    "code": {
+     "tok_s": 283.08483510987884,
+     "runs": [
+      395.17929014259744,
+      304.10586841437555,
+      242.50671316782567
+     ],
+     "counted": true
+    },
+    "prose": {
+     "tok_s": 164.41218439807102,
+     "runs": [
+      158.5225830245201,
+      168.27915119743432,
+      166.7760004235404
+     ],
+     "counted": true
+    },
+    "russian": {
+     "tok_s": 130.39701053576445,
+     "runs": [
+      115.76972246826642,
+      134.07211685840863,
+      144.71459772212725
+     ],
+     "counted": true
+    },
+    "edit": {
+     "tok_s": 523.7004304716114,
+     "runs": [
+      491.52843119427837,
+      555.1209741921477,
+      528.3774813270232
+     ],
+     "counted": true
+    },
+    "four": {
+     "tok_s": 391.3025097251464,
+     "seconds": 6.133362143998966
+    },
+    "reading": {
+     "2000": {
+      "tokens": 2608,
+      "first_s": 0.7345418529948802,
+      "tok_s": 3550.5124580262386,
+      "right": true,
+      "next_first_s": 0.1256736590003129,
+      "next_right": true
+     },
+     "8000": {
+      "tokens": 7836,
+      "first_s": 1.9140045789972646,
+      "tok_s": 4094.034092700673,
+      "right": true,
+      "next_first_s": 0.12632470999960788,
+      "next_right": true
+     },
+     "32000": {
+      "tokens": 31768,
+      "first_s": 7.748335744996439,
+      "tok_s": 4099.977213882928,
+      "right": true,
+      "next_first_s": 0.12941973099805182,
+      "next_right": true
+     },
+     "64000": {
+      "tokens": 63914,
+      "first_s": 15.653636057002586,
+      "tok_s": 4083.01303079091,
+      "right": true,
+      "next_first_s": 0.1346652729989728,
+      "next_right": true
+     }
+    },
+    "humaneval": {
+     "tasks": 164,
+     "lost": 0,
+     "seconds": 139.36061692237854,
+     "tokens": 69123,
+     "passed": 147,
+     "failed": {
+      "HumanEval/32": "base wrong answer",
+      "HumanEval/39": "plus too slow",
+      "HumanEval/55": "plus raises ValueError",
+      "HumanEval/57": "plus wrong answer",
+      "HumanEval/64": "base wrong answer",
+      "HumanEval/76": "plus wrong answer",
+      "HumanEval/91": "plus wrong answer",
+      "HumanEval/93": "base wrong answer",
+      "HumanEval/101": "base wrong answer",
+      "HumanEval/116": "base wrong answer",
+      "HumanEval/120": "base wrong answer",
+      "HumanEval/124": "plus wrong answer",
+      "HumanEval/132": "plus wrong answer",
+      "HumanEval/141": "plus wrong answer",
+      "HumanEval/145": "base wrong answer",
+      "HumanEval/151": "plus wrong answer",
+      "HumanEval/163": "no end within 90 s"
+     }
+    },
+    "card_mib": 62484.0,
+    "watt": 131.29701219512205,
+    "start_s": 23.037817239761353,
+    "model": "qwen4-35b-a3b-nibbler"
+   },
+   "vLLM plain": {
+    "errors": [],
+    "arithmetic": true,
+    "code": {
+     "tok_s": 132.5738288724379,
+     "runs": [
+      132.55269339226405,
+      132.19862861444295,
+      132.97242769918165
+     ],
+     "counted": true
+    },
+    "prose": {
+     "tok_s": 133.25190146316436,
+     "runs": [
+      133.24660652912956,
+      132.98207355809984,
+      133.52814349572685
+     ],
+     "counted": true
+    },
+    "russian": {
+     "tok_s": 132.9725808310476,
+     "runs": [
+      133.0427434161299,
+      132.79625416420507,
+      133.07910130280052
+     ],
+     "counted": true
+    },
+    "edit": {
+     "tok_s": 131.80567579962565,
+     "runs": [
+      132.03652194329305,
+      131.80768836678925,
+      131.5736299601407
+     ],
+     "counted": true
+    },
+    "four": {
+     "tok_s": 324.241927641468,
+     "seconds": 6.828234757005703
+    },
+    "reading": {
+     "8000": {
+      "tokens": 10285,
+      "first_s": 1.0804272629902698,
+      "tok_s": 9519.382148442348,
+      "right": true,
+      "next_first_s": 0.11793162800313439,
+      "next_right": true
+     }
+    },
+    "card_mib": 60400.0,
+    "watt": 177.346,
+    "start_s": 210.17939496040344,
+    "model": "vllm-qwen4-plain"
+   },
+   "vLLM MTP": {
+    "errors": [],
+    "arithmetic": true,
+    "code": {
+     "tok_s": 213.10110462606116,
+     "runs": [
+      217.36596702280426,
+      221.94509426145532,
+      201.13967032099654
+     ],
+     "counted": true
+    },
+    "prose": {
+     "tok_s": 156.61087190364347,
+     "runs": [
+      153.79334344241178,
+      149.98737238277715,
+      167.04814077191273
+     ],
+     "counted": true
+    },
+    "russian": {
+     "tok_s": 162.04124290564604,
+     "runs": [
+      157.90262776465633,
+      161.79937013813054,
+      166.6584849832275
+     ],
+     "counted": true
+    },
+    "edit": {
+     "tok_s": 227.1789630628871,
+     "runs": [
+      224.33829628600336,
+      229.05253697971654,
+      228.20193660687855
+     ],
+     "counted": true
+    },
+    "four": {
+     "tok_s": 371.47675136941484,
+     "seconds": 5.9465363360068295
+    },
+    "reading": {
+     "2000": {
+      "tokens": 2608,
+      "first_s": 0.2755520880018594,
+      "tok_s": 9464.635230716893,
+      "right": true,
+      "next_first_s": 0.13337919498735573,
+      "next_right": true
+     },
+     "8000": {
+      "tokens": 7836,
+      "first_s": 0.8533900239999639,
+      "tok_s": 9182.2024861171,
+      "right": true,
+      "next_first_s": 0.12806123300106265,
+      "next_right": true
+     },
+     "32000": {
+      "tokens": 31768,
+      "first_s": 3.5035980549873784,
+      "tok_s": 9067.250152961522,
+      "right": true,
+      "next_first_s": 0.144459552000626,
+      "next_right": true
+     },
+     "64000": {
+      "tokens": 63914,
+      "first_s": 7.123411648994079,
+      "tok_s": 8972.386147166648,
+      "right": true,
+      "next_first_s": 0.1608015410020016,
+      "next_right": true
+     }
+    },
+    "per_round": 2.4299234796616993,
+    "card_mib": 60358.0,
+    "watt": 193.99000000000004,
+    "start_s": 152.11988258361816,
+    "model": "vllm-qwen4-mtp"
+   },
+   "vLLM DFlash2": {
+    "errors": [],
+    "arithmetic": true,
+    "code": {
+     "tok_s": 329.1686090015553,
+     "runs": [
+      374.2514138484559,
+      356.3873107620518,
+      275.03252257607136
+     ],
+     "counted": true
+    },
+    "prose": {
+     "tok_s": 168.1795800942339,
+     "runs": [
+      165.0499215377077,
+      169.2584006544004,
+      170.32362798071784
+     ],
+     "counted": true
+    },
+    "russian": {
+     "tok_s": 139.3412200269361,
+     "runs": [
+      129.87218295229437,
+      141.70187340252463,
+      147.64650379841362
+     ],
+     "counted": true
+    },
+    "edit": {
+     "tok_s": 374.9572632531181,
+     "runs": [
+      333.412247257164,
+      358.9714400886139,
+      451.2869695261535
+     ],
+     "counted": true
+    },
+    "four": {
+     "tok_s": 576.3092355847904,
+     "seconds": 3.8434227030084003
+    },
+    "reading": {
+     "2000": {
+      "tokens": 2608,
+      "first_s": 0.2709848310041707,
+      "tok_s": 9624.154940096483,
+      "right": true,
+      "next_first_s": 0.12194538900803309,
+      "next_right": true
+     },
+     "8000": {
+      "tokens": 7836,
+      "first_s": 0.8066367179999361,
+      "tok_s": 9714.410248307864,
+      "right": true,
+      "next_first_s": 0.12803295699995942,
+      "next_right": true
+     },
+     "32000": {
+      "tokens": 31768,
+      "first_s": 3.263308401001268,
+      "tok_s": 9734.905836743088,
+      "right": true,
+      "next_first_s": 0.13382187100069132,
+      "next_right": true
+     },
+     "64000": {
+      "tokens": 63914,
+      "first_s": 6.659587831993122,
+      "tok_s": 9597.29064506856,
+      "right": true,
+      "next_first_s": 0.15856596200319473,
+      "next_right": true
+     }
+    },
+    "humaneval": {
+     "tasks": 164,
+     "lost": 0,
+     "seconds": 79.70836591720581,
+     "tokens": 59705,
+     "passed": 152,
+     "failed": {
+      "HumanEval/32": "base wrong answer",
+      "HumanEval/55": "base wrong answer",
+      "HumanEval/75": "base wrong answer",
+      "HumanEval/76": "plus wrong answer",
+      "HumanEval/91": "plus wrong answer",
+      "HumanEval/99": "plus wrong answer",
+      "HumanEval/116": "base wrong answer",
+      "HumanEval/125": "base wrong answer",
+      "HumanEval/132": "plus wrong answer",
+      "HumanEval/141": "plus wrong answer",
+      "HumanEval/145": "base wrong answer",
+      "HumanEval/151": "plus wrong answer"
+     }
+    },
+    "per_round": 4.654694881252832,
+    "card_mib": 60412.0,
+    "watt": 183.92637500000006,
+    "start_s": 139.1102249622345,
+    "model": "vllm-qwen4-dflash2"
+   }
+  },
+  "Qwen3.8-Flash-Next": {
+   "Strata": {
+    "errors": [],
+    "arithmetic": true,
+    "code": {
+     "tok_s": 87.1954521495098,
+     "runs": [
+      78.95477032534868,
+      87.7247766241115,
+      95.47207743018332
+     ],
+     "counted": true
+    },
+    "prose": {
+     "tok_s": 71.40628527835695,
+     "runs": [
+      64.93744098568618,
+      74.52571096284176,
+      75.78350383809696
+     ],
+     "counted": true
+    },
+    "russian": {
+     "tok_s": 72.08844387001992,
+     "runs": [
+      76.94110281707849,
+      66.58596224502371,
+      73.52718526711335
+     ],
+     "counted": true
+    },
+    "edit": {
+     "tok_s": 93.31823559803719,
+     "runs": [
+      77.29925464321563,
+      101.45246346769386,
+      106.90054784712352
+     ],
+     "counted": true
+    },
+    "four": {
+     "tok_s": 68.86434780455849,
+     "seconds": 30.364042740002333
+    },
+    "reading": {
+     "2000": {
+      "tokens": 2626,
+      "first_s": 4.167380090999359,
+      "tok_s": 630.132107621187,
+      "right": true,
+      "next_first_s": 0.5909904579966678,
+      "next_right": true
+     },
+     "8000": {
+      "tokens": 7796,
+      "first_s": 8.214092604001053,
+      "tok_s": 949.1005733490999,
+      "right": true,
+      "next_first_s": 0.45061254600295797,
+      "next_right": true
+     },
+     "32000": {
+      "tokens": 31703,
+      "first_s": 12.665259356006572,
+      "tok_s": 2503.1465293258816,
+      "right": true,
+      "next_first_s": 0.4877302070017322,
+      "next_right": true
+     },
+     "64000": {
+      "tokens": 63909,
+      "first_s": 25.181107352000254,
+      "tok_s": 2537.9741687540763,
+      "right": true,
+      "next_first_s": 0.5659434320041328,
+      "next_right": true
+     }
+    },
+    "card_mib": 64200.0,
+    "watt": 170.94805084745764,
+    "start_s": 92.10297513008118,
+    "model": "qwen3.8-flash-next-unsloth-ud-q5_k_xl"
+   },
+   "vLLM": {
+    "errors": [],
+    "arithmetic": true,
+    "code": {
+     "tok_s": 10.855592136489296,
+     "runs": [
+      10.866447886832638,
+      10.850347779350665,
+      10.850539496941222
+     ],
+     "counted": true
+    },
+    "prose": {
+     "tok_s": 10.849358570148224,
+     "runs": [
+      10.847937447092807,
+      10.851891876532765,
+      10.848247278216926
+     ],
+     "counted": true
+    },
+    "russian": {
+     "tok_s": 10.850418563473319,
+     "runs": [
+      10.848083374176232,
+      10.855063508492304,
+      10.848111788549511
+     ],
+     "counted": true
+    },
+    "edit": {
+     "tok_s": 10.84106909925275,
+     "runs": [
+      10.840658863170743,
+      10.842333647742393,
+      10.840215017146205
+     ],
+     "counted": true
+    },
+    "four": {
+     "tok_s": 12.603616540116471,
+     "seconds": 167.72963484498905
+    },
+    "reading": {
+     "2000": {
+      "tokens": 2626,
+      "first_s": 9.12548181200691,
+      "tok_s": 287.76562751402605,
+      "right": true,
+      "next_first_s": 4.713052146995324,
+      "next_right": true
+     },
+     "8000": {
+      "tokens": 7796,
+      "first_s": 23.240873464994365,
+      "tok_s": 335.4435026610516,
+      "right": true,
+      "next_first_s": 5.7682646899920655,
+      "next_right": true
+     },
+     "32000": {
+      "tokens": 31703,
+      "first_s": 91.98247320399969,
+      "tok_s": 344.6634874634079,
+      "right": true,
+      "next_first_s": 5.689951439999277,
+      "next_right": true
+     },
+     "64000": {
+      "tokens": 63909,
+      "first_s": 185.31755373800115,
+      "tok_s": 344.86209595855917,
+      "right": true,
+      "next_first_s": 5.134744871000294,
+      "next_right": true
+     }
+    },
+    "card_mib": 60266.0,
+    "watt": 85.51269284712478,
+    "start_s": 365.28801345825195,
+    "model": "vllm-flash"
+   }
+  }
+ }
+}

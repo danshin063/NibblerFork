@@ -4,7 +4,7 @@
 # only the server and what it links. Then tools/release/package.sh makes the archive from it.
 # The Linux twin of build-release.ps1.
 #   tools/release/build-release.sh [build name]
-# NIBBLER_CMAKE_ARGS adds cmake options, for example -DNIBBLER_MCPU=<cores> when the machine that builds has other
+# NIBBLER_CMAKE_ARGS adds cmake options, for example -DNIBBLER_MARCH=<processor> when the machine that builds has other
 # cores than the DGX Spark (the root CMakeLists.txt compiles for the building machine's own).
 set -euo pipefail
 
@@ -34,6 +34,22 @@ if ! NIBBLER_CMAKE_ARGS="-DNIBBLER_RELEASE=ON ${NIBBLER_CMAKE_ARGS:-}" bash "$ro
 fi
 if [ ! -x "$b/bin/nibbler" ]; then
     echo "The release build made no $b/bin/nibbler." >&2
+    exit 1
+fi
+# conda-forge's GCC (tools/get-gcc.sh) writes its own lib folder into every program as a search path (RPATH), whatever
+# cmake is told. Take it out: nibbler runs with the system's libcurl. Then see that it still loads.
+cmake=${NIBBLER_GCC_DIR:-$root/toolchain/gcc}/bin/cmake
+[ -x "$cmake" ] || cmake=$HOME/nibbler-gcc/bin/cmake
+[ -x "$cmake" ] || cmake=cmake
+strip=$(mktemp --suffix=.cmake)
+echo 'file(RPATH_REMOVE FILE "${PROGRAM}")' > "$strip"
+"$cmake" "-DPROGRAM=$b/bin/nibbler" -P "$strip"
+rm -f -- "$strip"
+code=0
+"$b/bin/nibbler" --help > /dev/null 2>&1 || code=$?
+if [ "$code" = 127 ]; then
+    echo "nibbler does not load with the system's libraries:" >&2
+    "$b/bin/nibbler" --help 2>&1 | head -n 5 >&2 || true
     exit 1
 fi
 # Did the vision tower make it in? src/server/gpu_tower.cpp, built only with src/vision, says so at start.
