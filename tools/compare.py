@@ -364,8 +364,8 @@ class Watch:
                 "hot": max(self.hot or [0]), "mhz": min(self.mhz or [0]), "limit": min(self.limit or [0])}
 
 
-def strata(args, sizes, family="unsloth", weights=None, tag="strata", exam=False):
-    """weights: Strata's name of them; None: the ones its owner uses"""
+def strata(args, sizes, family="unsloth", weights=None, tag="strata", exam=False, more=(), wait=1200):
+    """more: further options of its launch; wait: seconds until it must answer, a download included. weights: Strata's name of them; None: the ones its owner uses"""
     exe = args.strata or shutil.which("strata") or os.path.expanduser("~/.local/bin/strata")
     if not os.path.exists(exe):
         print("SKIP   strata is not in the PATH: give it with STRATA_BIN=<path>")
@@ -373,7 +373,7 @@ def strata(args, sizes, family="unsloth", weights=None, tag="strata", exam=False
     mark = os.path.join(args.logs, "strata-started")
     log = open(os.path.join(args.logs, "compare-%s.log" % tag), "w")
     stop = [exe, "launch", "--stop", "--data-dir", args.strata_data]
-    cmd = [exe, "launch", "--access", "lan", "--no-api-key", "--family", family, "--model", weights or args.strata_model, "--yes", "--no-tui", "--data-dir", args.strata_data]
+    cmd = [exe, "launch", "--access", "lan", "--no-api-key", "--family", family, "--model", weights or args.strata_model, "--yes", "--no-tui", "--data-dir", args.strata_data, *more]
     print("\n== Strata, %s\n$ %s" % (weights or args.strata_model, " ".join(cmd)), flush=True)
     with open(mark, "w") as f:
         f.write(" ".join(stop) + "\n")
@@ -381,7 +381,7 @@ def strata(args, sizes, family="unsloth", weights=None, tag="strata", exam=False
     Guard.stop = lambda: (subprocess.Popen(stop, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT), p.terminate())
     try:
         # the command may stay or may leave a server behind and end with 0
-        model, s = up(args.strata_url, 1200, lambda: p.poll() in (None, 0) and not Guard.why)
+        model, s = up(args.strata_url, wait, lambda: p.poll() in (None, 0) and not Guard.why)
         if not model:
             print("FAIL   Strata did not answer at %s within %.0f s, see compare-%s.log" % (args.strata_url, s, tag))
             return {"errors": ["did not start"]}
@@ -820,12 +820,12 @@ def main():
             finally:
                 TASKS[:] = []
         slow = os.environ.get("LLAMA_EXAM") == "1"      # HumanEval+ may take hours there
-        q, f = [], []
-        if args.llama and args.gguf and os.environ.get("REST_WHAT") != "ollama":
+        what, q, f = os.environ.get("REST_WHAT") or "", [], []
+        if args.llama and args.gguf and not what:
             q.append(("llama tasks", lambda: with_tasks("only", lambda: llama(args, [8000], "llama-tasks", "draft-dflash2,ngram-mod" if args.gguf_draft else None))))
-        if args.ollama and args.gguf_ollama:
+        if args.ollama and args.gguf_ollama and what != "strata":
             q.append(("Ollama", lambda: with_tasks("with", lambda: ollama(args, sizes, "ollama-qwen4", "own-qwen4:latest", True, args.gguf_ollama, own4))))
-        if args.llama and args.gguf_flash and os.environ.get("REST_WHAT") != "ollama":
+        if args.llama and args.gguf_flash and not what:
             ways = {"fixed": ["-fit", "on", "-b", "4096", "-ub", "2048"], "cache": ["--moe-cache-fit"]}      # layers in the RAM for good; the most used experts on the card
             seen, short = {}, [2000, 8000]
             def way(w):
@@ -836,8 +836,22 @@ def main():
                 print("experts: %s" % w, flush=True)
                 return with_tasks("with", lambda: first_that_starts(*[lambda d=d: llama_flash(args, sizes, "llama-flash-%s" % ("mtp" if d else "plain"), ways[w], d, slow) for d in (True, False)]))
             f = [("llama fixed", lambda: way("fixed")), ("llama cache", lambda: way("cache")), ("llama best", best)]
-        if args.ollama and args.gguf_flash:
+        if args.ollama and args.gguf_flash and what != "strata":
             f.append(("Ollama", lambda: with_tasks("with", lambda: ollama(args, sizes, "ollama-flash", "own-flash-next:latest", slow, args.gguf_flash, own_flash))))
+        if what == "strata":      # both models on the Strata that is installed now, and the short tasks on vLLM
+            dirs = [os.path.join(args.vllm, "models/qwen4-nvfp4-%d" % n) for n in (11, 4)] if args.vllm else []
+            src = os.path.join(args.models, "qwen4-nvfp4")
+            d = next((d for d in dirs if os.path.exists(os.path.join(d, "config.json"))
+                      and os.path.exists(os.path.join(src, "model-00001-of-000%s.safetensors" % d[-2:].replace("-", "0")))), None)
+            if d:
+                df = {"method": "dflash", "model": os.path.join(args.vllm, "models/dflash2"), "num_speculative_tokens": 7}
+                q.append(("vLLM tasks", lambda: with_tasks("only", lambda: vllm(args, [8000], "vllm-tasks", d, ["--speculative-config", json.dumps(df)], "qwen4"))))
+            else:
+                print("SKIP   vLLM or its copy of Qwen4 is not here", flush=True)
+            w4 = os.environ.get("STRATA_QWEN4") or "Ultra"      # Strata has no NVFP4 of Qwen4: its own largest build
+            s4 = lambda tag, more: lambda: strata(args, sizes, "qwen4-35b-a3b", w4, tag, True, more, 4 * 3600)
+            q.append(("Strata", lambda: with_tasks("with", lambda: first_that_starts(s4("strata-qwen4", ["--drafting", "dflash2"]), s4("strata-qwen4-default", [])))))
+            f.append(("Strata", lambda: with_tasks("with", lambda: strata(args, sizes, "nvfp4", args.strata_nvfp4 or "NVFP4-NVIDIA", "strata-nvfp4", True))))
         plan = [(t, x) for key, t, x in (("qwen4", "Qwen4-35B-A3B", q), ("flash", "Qwen3.8-Flash-Next", f)) if x and args.only in (None, key)]
     known, since = {}, ""
     if args.known and os.path.exists(args.known):

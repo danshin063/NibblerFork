@@ -62,7 +62,7 @@ N/A: the original has no published data for Qwen3.8-Flash-Next; support for this
 - On new code, NibblerFork and vLLM are level on Qwen4. Runs differ by 3-4 %.
 - All engines measured on this card used the same NVFP4 weights; llama.cpp and Ollama ran them converted to GGUF, values unchanged (for Ollama the n-gram table was widened from 8 to 16 bits, which `tools/gguf_f16.py` does without loss).
 - On Qwen4 all of them used the DFlash 2 drafter, except Ollama: this version drafted with the model's own MTP head, and ran with its default settings. On Flash-Next vLLM ran without drafts and read the experts that do not fit over PCIe, which holds it back.
-- Strata's context was set to 128K, NibblerFork's to 72K.
+- Strata was version 0.2.23 of 27 November 2026; newer ones may be faster. Its context was set to 128K, NibblerFork's to 72K.
 - Measured 21-30 December 2026: vLLM and llama.cpp on the 21st, Strata on the 26th, NibblerFork on the 24th (Qwen4) and the 26th (Flash-Next, and reading for both), Ollama 0.40.23 on the 30th. vLLM was a nightly build of 0.36.
 - Machine: one CMP 170HX (64 GB, 250 W), Core i9-7900X, 128 GB of DDR4 at 2400 MT/s (Flash-Next against Strata: 2600), Debian 12, driver 610.43.03.
 - "Not measured" means just that: for Flash-Next on llama.cpp and Ollama there was no room on the disk for another copy of the model. `CHECK_REST=1 tools/cmp170hx.sh check` measures them where there is one.
@@ -156,7 +156,7 @@ All steps in detail, tests and troubleshooting: **[docs/build.md](docs/build.md)
 
 ## Good to know
 
-- The router was tested with stand-ins for the models, not yet for long with the real ones.
+- Changing the model took 84 s to Flash-Next and 31 s back to Qwen4, from the request to the whole short answer (one run each, 30 December 2026). The router has not been through a long run yet.
 - The CMP 170HX is passively cooled: give it a fan. During the measurements it drew 148-193 W on average.
 - Two identical requests to Flash-Next may differ in wording, because the CPU's share of the sums rounds differently. `NIBBLER_CPU_EXPERTS=0` makes answers repeatable, at less speed.
 - With 200K of context Flash-Next has fewer experts on the card: new code 160 instead of 163 tok/s, edits 185 instead of 243 (same day, RAM at 2400).

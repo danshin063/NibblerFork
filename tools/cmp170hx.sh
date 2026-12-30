@@ -41,7 +41,8 @@
 #                                            CHECK_FULL=1: everything all the same
 #                                            CHECK_READING=1: only the kernels of prompt chunks and how fast both models read
 #                                            CHECK_OLLAMA=1: only the step ollama
-#                                            CHECK_REST=1: only Flash-Next on llama.cpp, the short tasks for Qwen4 there, both models on Ollama from these GGUF files; REST_WHAT=ollama: Ollama alone
+#                                            CHECK_REST=1: only Flash-Next on llama.cpp, the short tasks for Qwen4 there, both models on Ollama from these GGUF files; REST_WHAT=ollama: Ollama alone;
+#                                            REST_WHAT=strata: both models on Strata (fetches its Qwen4, up to 50 GB), the short tasks on vLLM
 #                                            CHECK_FINAL=1: the final run for both models, about an hour and a half: every test, kl, the
 #                                            comparison with all texts and sizes, HumanEval+, the tasks of tools/accuracy.py, a context
 #                                            of 200K tokens, 10 minutes of mixed load. The other servers' numbers are the stored ones
@@ -456,7 +457,19 @@ run() {
         [ -n "$m" ] || m=$(find -L "$s" "$NIBBLER_MODELS" -iname 'mtp-*Flash-Next*.gguf' ! -iname '*shared*' -size +1G 2> /dev/null | sort | tail -n 1)
         if [ -n "$g" ]; then echo "Flash-Next for llama.cpp: $g; MTP: ${m:-none}" | tee -a "$logs/summary.txt"; with+=(--gguf-flash "$g" ${m:+--gguf-mtp "$m"})
         else echo "no whole GGUF of Flash-Next in $s or $NIBBLER_MODELS (FLASH_GGUF=<its first file>)" | tee -a "$logs/summary.txt"; fi
-        if [ -x "$o" ]; then
+        if [ "${REST_WHAT:-}" = strata ]; then
+            x=${STRATA_BIN:-$(command -v strata)}; x=${x:-$HOME/.local/bin/strata}
+            [ -x "$x" ] || { echo 'no Strata here (STRATA_BIN=<path>)' | tee -a "$logs/summary.txt"; return 1; }
+            { "$x" --version; "$x" launch --plan --family qwen4-35b-a3b --model "${STRATA_QWEN4:-Ultra}" --data-dir "$s" --no-tui; } < /dev/null > "$logs/strata-plan.log" 2>&1 || {
+                tail -n 5 "$logs/strata-plan.log"; echo 'this Strata does not know Qwen4-35B-A3B or cannot plan it: strata update, then again' | tee -a "$logs/summary.txt"; return 1; }
+            head -n 1 "$logs/strata-plan.log" | tee -a "$logs/summary.txt"
+            # would it take the very weights of the others? only asked, not started
+            [ ! -f "$NIBBLER_MODELS/gguf/qwen4-nvfp4-$n.gguf" ] || "$x" launch --plan --model-path "$NIBBLER_MODELS/gguf/qwen4-nvfp4-$n.gguf" --data-dir "$s" --no-tui < /dev/null > "$logs/strata-plan-own.log" 2>&1
+            of=$(($(df -Pk "$s" | awk 'NR == 2 { print $4 }') / 1000000))
+            if [ "$of" -lt 60 ] && [ -z "$(find -L "$s" -name 'Qwen4-35B-A3B-Ultra.strata' -size +20G 2> /dev/null)" ]; then echo "Strata's Qwen4 needs up to 60 GB in $s, $of are free" | tee -a "$logs/summary.txt"; return 1; fi
+            with+=(--strata "$x" --strata-data "$s" --cuda "$cuda_dir" --gcc "$gcc_dir")
+            [ -f "$root/toolchain/vllm/installed" ] && with+=(--vllm "$root/toolchain/vllm")
+        elif [ -x "$o" ]; then
             with+=(--ollama "$o"); x=$NIBBLER_MODELS/gguf/qwen4-nvfp4-$n-f16.gguf      # the same values; Ollama's check of the file does not know their 8-bit type
             if [ ! -f "$x" ] && [ -f "$NIBBLER_MODELS/gguf/qwen4-nvfp4-$n.gguf" ]; then step gguf-f16 3600 python3 -I tools/gguf_f16.py "$NIBBLER_MODELS/gguf/qwen4-nvfp4-$n.gguf" "$x"; tail -n 1 "$logs/gguf-f16.log"; fi
             [ -f "$x" ] && with+=(--gguf-ollama "$x")
@@ -466,6 +479,7 @@ run() {
         echo "To watch it from another terminal: tail -f $logs/compare.log"
         step compare 43200 python3 -I tools/compare.py --logs "$logs" "${with[@]}"
         local code=$?
+        if [ -f "$logs/strata-started" ]; then echo 'stopping Strata'; "$x" launch --stop --data-dir "$s" && rm -f -- "$logs/strata-started"; fi
         grep -E '^SKIP|^FAIL|^experts|tasks with' "$logs/compare.log"; grep -A 26 '^RESULT' "$logs/compare.log"
         return $code ;;
     placement) gtest placement 300 placement && cat "$logs/placement.log" ;;
@@ -600,7 +614,7 @@ run() {
         # --rsyncable: a small change in the sources changes a small part of the archive, so tools/update.sh fetches only that
         tar -cf - --transform 's|^|Nibbler/|' -T "$l" | gzip -6 --rsyncable > "$f.new" && gzip -t "$f.new" && mv -- "$f.new" "$f" && ls -lh "$f"
         rm -f -- "$l" SOURCE_COMMIT ;;
-    *) sed -n '2,53p' "$0" | sed 's/^# \{0,1\}//'; return 2 ;;
+    *) sed -n '2,54p' "$0" | sed 's/^# \{0,1\}//'; return 2 ;;
     esac
 }
 run "${1:-help}" "${2:-}"; exit   # bash reads no further: tools/update.sh may replace this file while it runs
