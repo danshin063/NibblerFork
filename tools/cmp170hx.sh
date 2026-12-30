@@ -42,7 +42,8 @@
 #                                            CHECK_READING=1: only the kernels of prompt chunks and how fast both models read
 #                                            CHECK_OLLAMA=1: only the step ollama
 #                                            CHECK_REST=1: only Flash-Next on llama.cpp, the short tasks for Qwen4 there, both models on Ollama from these GGUF files; REST_WHAT=ollama: Ollama alone;
-#                                            REST_WHAT=strata: both models on Strata (fetches its Qwen4, up to 50 GB), the short tasks on vLLM
+#                                            REST_WHAT=strata: both models on Strata (fetches its Qwen4, up to 50 GB), the short tasks on vLLM;
+#                                            REST_WHAT=flash: Flash-Next on llama.cpp from Nibbler's own weights (writes 136 GB of GGUF)
 #                                            CHECK_FINAL=1: the final run for both models, about an hour and a half: every test, kl, the
 #                                            comparison with all texts and sizes, HumanEval+, the tasks of tools/accuracy.py, a context
 #                                            of 200K tokens, 10 minutes of mixed load. The other servers' numbers are the stored ones
@@ -446,6 +447,10 @@ run() {
         [ -e "$NIBBLER_MODELS/qwen4-nvfp4/model-00001-of-00011.safetensors" ] && n=11
         [ -f "$NIBBLER_MODELS/gguf/qwen4-nvfp4-$n.gguf" ] && with+=(--gguf "$NIBBLER_MODELS/gguf/qwen4-nvfp4-$n.gguf") || echo 'no GGUF of Qwen4: llama.cpp does not do its tasks' | tee -a "$logs/summary.txt"
         [ -f "$NIBBLER_MODELS/gguf/qwen4-dflash2.gguf" ] && with+=(--gguf-draft "$NIBBLER_MODELS/gguf/qwen4-dflash2.gguf")
+        if [ "${REST_WHAT:-}" = flash ]; then      # from the very weights Nibbler reads
+            step gguf-flash 21600 bash tools/get-vllm.sh gguf-flash || { tail -n 4 "$logs/gguf-flash.log"; return 1; }
+            g=$(sed -n 's/^model //p' "$logs/gguf-flash.log" | tail -n 1); with+=(--gguf-table "$(sed -n 's/^table //p' "$logs/gguf-flash.log" | tail -n 1)")
+        fi
         # Strata's own download serves llama.cpp too; a folder with parts missing is not taken
         if [ -z "$g" ]; then
             while IFS= read -r x; do
@@ -454,7 +459,7 @@ run() {
                 echo "parts are missing: $x" | tee -a "$logs/summary.txt"
             done < <(find -L "$s" "$NIBBLER_MODELS" -iname '*Flash-Next*-00001-of-*.gguf' ! -iname '*IQ[123]*' ! -iname '*Q2*' 2> /dev/null | sort)
         fi
-        [ -n "$m" ] || m=$(find -L "$s" "$NIBBLER_MODELS" -iname 'mtp-*Flash-Next*.gguf' ! -iname '*shared*' -size +1G 2> /dev/null | sort | tail -n 1)
+        [ -n "$m" ] || [ "${REST_WHAT:-}" = flash ] || m=$(find -L "$s" "$NIBBLER_MODELS" -iname 'mtp-*Flash-Next*.gguf' ! -iname '*shared*' -size +1G 2> /dev/null | sort | tail -n 1)
         if [ -n "$g" ]; then echo "Flash-Next for llama.cpp: $g; MTP: ${m:-none}" | tee -a "$logs/summary.txt"; with+=(--gguf-flash "$g" ${m:+--gguf-mtp "$m"})
         else echo "no whole GGUF of Flash-Next in $s or $NIBBLER_MODELS (FLASH_GGUF=<its first file>)" | tee -a "$logs/summary.txt"; fi
         if [ "${REST_WHAT:-}" = strata ]; then
@@ -469,6 +474,7 @@ run() {
             if [ "$of" -lt 60 ] && [ -z "$(find -L "$s" -name 'Qwen4-35B-A3B-Ultra.strata' -size +20G 2> /dev/null)" ]; then echo "Strata's Qwen4 needs up to 60 GB in $s, $of are free" | tee -a "$logs/summary.txt"; return 1; fi
             with+=(--strata "$x" --strata-data "$s" --cuda "$cuda_dir" --gcc "$gcc_dir")
             [ -f "$root/toolchain/vllm/installed" ] && with+=(--vllm "$root/toolchain/vllm")
+        elif [ "${REST_WHAT:-}" = flash ]; then :
         elif [ -x "$o" ]; then
             with+=(--ollama "$o"); x=$NIBBLER_MODELS/gguf/qwen4-nvfp4-$n-f16.gguf      # the same values; Ollama's check of the file does not know their 8-bit type
             if [ ! -f "$x" ] && [ -f "$NIBBLER_MODELS/gguf/qwen4-nvfp4-$n.gguf" ]; then step gguf-f16 3600 python3 -I tools/gguf_f16.py "$NIBBLER_MODELS/gguf/qwen4-nvfp4-$n.gguf" "$x"; tail -n 1 "$logs/gguf-f16.log"; fi
@@ -614,7 +620,7 @@ run() {
         # --rsyncable: a small change in the sources changes a small part of the archive, so tools/update.sh fetches only that
         tar -cf - --transform 's|^|Nibbler/|' -T "$l" | gzip -6 --rsyncable > "$f.new" && gzip -t "$f.new" && mv -- "$f.new" "$f" && ls -lh "$f"
         rm -f -- "$l" SOURCE_COMMIT ;;
-    *) sed -n '2,54p' "$0" | sed 's/^# \{0,1\}//'; return 2 ;;
+    *) sed -n '2,55p' "$0" | sed 's/^# \{0,1\}//'; return 2 ;;
     esac
 }
 run "${1:-help}" "${2:-}"; exit   # bash reads no further: tools/update.sh may replace this file while it runs

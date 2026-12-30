@@ -39,6 +39,9 @@ Against Strata on the same NVIDIA NVFP4 weights, one run (20261226-182340):
 | the same after the work on reading (20261226-221826, Strata not measured again) | 2976 | 2760 | -7 % |
 | HumanEval+, of 164 | 156 | 155 | within chance |
 
+Strata measured again on its engine 0.1.97 (20261231-010051), the same weights: code 122.1, edits 149.1, prose 94.1, Russian 76.1, four at once 131.9,
+reading 64K 2712 (partly at 145 W), HumanEval+ 156. Against that Nibbler is ahead by 45 % on code and 65 % on edits.
+
 The expert counts saved from earlier runs of the same texts give no advantage: without them (`N no counts`) 180.5 / 259.5. One thing was unequal:
 Strata's context of 128K against 72K. vLLM ran without drafts.
 

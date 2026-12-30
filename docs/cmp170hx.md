@@ -3,7 +3,7 @@
 How to build and run: [build.md](build.md). All flags and variables: [options.md](options.md). What made it faster and what did not:
 [optimizations.md](optimizations.md). This file explains how the port works and why.
 
-**State on 26 December 2026.** Both models run on Nibbler itself. Flash-Next: code 177.0, edits 245.3 tok/s (Strata on the same weights 103.3 / 123.5). Qwen4:
+**State on 26 December 2026.** Both models run on Nibbler itself. Flash-Next: code 177.0, edits 245.3 tok/s (Strata on the same weights 103.3 / 123.5, and 122.1 / 149.1 on its engine 0.1.97 of 31 December). Qwen4:
 code 329.5, edits 809.1 (vLLM 329 / 375). Strata and vLLM read long texts faster.
 
 The port starts from Nibbler 0.4.5 for Blackwell (sm_121a, Arm, memory shared by CPU and GPU) and targets the GA100 (sm_80, a discrete card, Linux x86-64).

@@ -27,26 +27,26 @@ Tokens per second, more is better; the best value of a row on the CMP 170HX is b
 
 ### Qwen3.8-Flash-Next
 
-| | NibblerFork | Original Nibbler | Strata | vLLM | llama.cpp | Ollama |
+| | NibblerFork | Original Nibbler | Strata | vLLM | llama.cpp, no drafts ² | Ollama |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Writing new code | **177.0** | N/A | 103.3 | 10.9 | not measured | not measured |
-| Editing a file | **245.3** | N/A | 123.5 | 10.8 | not measured | not measured |
-| Prose | **110.5** | N/A | 79.7 | 10.8 | not measured | not measured |
-| Russian text | **86.4** | N/A | 70.8 | 10.9 | not measured | not measured |
-| Four requests at once | **199.2** | N/A | 102.1 | 12.6 | not measured | not measured |
-| Reading a prompt of 62-64K tokens | 2760 | N/A | **2976** | 345 | not measured | not measured |
-| Start, seconds (less is better) | 82 | N/A | **68** | 365 | not measured | not measured |
+| Writing new code | **177.0** | N/A | 122.1 | 10.9 | 32.8 | not measured |
+| Editing a file | **245.3** | N/A | 149.1 | 10.8 | 32.6 | not measured |
+| Prose | **110.5** | N/A | 94.1 | 10.8 | 32.8 | not measured |
+| Russian text | **86.4** | N/A | 76.1 | 10.9 | 32.8 | not measured |
+| Four requests at once | **199.2** | N/A | 131.9 | 12.6 | 53.6 | not measured |
+| Reading a prompt of 62-64K tokens | 2760 | N/A | 2712-**2976** | 345 | not measured | not measured |
+| Start, seconds (less is better) | 82 | N/A | 80 | 365 | **27** | not measured |
 
 ### Qwen4-35B-A3B
 
-| | NibblerFork | Original Nibbler, on RTX Spark ¹ | Strata | vLLM | llama.cpp | Ollama |
+| | NibblerFork | Original Nibbler, on RTX Spark ¹ | Strata, other weights ³ | vLLM | llama.cpp | Ollama |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Writing new code | **329.5** | 217-264 | not measured | 329.2 | 123.9 | 88.0 |
-| Editing a file | **809.1** | 526-629 | not measured | 375.0 | 261.1 | 93.6 |
-| Prose | **195.0** | 186 | not measured | 168.2 | 69.1 | 65.8 |
-| Russian text | **152.4** | not published | not measured | 139.3 | 59.5 | 65.4 |
-| Four requests at once | 516.1 | 436-466 | not measured | **576.3** | 161.4 | 142.1 |
-| Reading a prompt of 32K tokens | 6795 | 15698 | not measured | **9735** | 3434 | 2216 |
+| Writing new code | **329.5** | 217-264 | 198.4 | 329.2 | 123.9 | 88.0 |
+| Editing a file | **809.1** | 526-629 | 247.0 | 375.0 | 261.1 | 93.6 |
+| Prose | **195.0** | 186 | 132.7 | 168.2 | 69.1 | 65.8 |
+| Russian text | **152.4** | not published | 117.5 | 139.3 | 59.5 | 65.4 |
+| Four requests at once | 516.1 | 436-466 | 152.1 | **576.3** | 161.4 | 142.1 |
+| Reading a prompt of 32K tokens | 6795 | 15698 | 6074 | **9735** | 3434 | 2216 |
 | Start, seconds (less is better) | 21 | not published | not measured | 139 | **10** | 124 |
 
 ¹ **Another computer and other tests: a guide, not a race.** The [original Nibbler](https://github.com/HelgeMagnusKeck/Nibbler) by Helge Keck is built for the RTX Spark and DGX Spark
@@ -54,35 +54,41 @@ and does not run on a CMP 170HX. Its numbers are the author's, from the [benchma
 (read on 30 December 2026): a laptop with the RTX Spark, tests of its own at temperature 1.0, the server's own timings. A range covers several tests of a kind (prose: the mean of six).
 N/A: the original has no published data for Qwen3.8-Flash-Next; support for this model was added in this fork.
 
+² **A first number for llama.cpp, not its best.** It ran without drafts, with part of the experts fixed in RAM. Its cache for the busiest experts and its MTP drafts ran out of card memory
+at the default reserve; they will be measured with a larger one.
+
+³ **Strata has no NVFP4 build of Qwen4-35B-A3B.** It ran its own "Ultra" weights, so this column compares other files, not the engines alone. With DFlash 2 it answers one request at a time.
+
 <img src="docs/readme/flash.en.svg" width="100%" alt="Qwen3.8-Flash-Next, tok/s: the first table as a bar chart">
 <img src="docs/readme/qwen4.en.svg" width="100%" alt="Qwen4-35B-A3B, tok/s: the second table as a bar chart">
 
 **How to read this**
 
 - On new code, NibblerFork and vLLM are level on Qwen4. Runs differ by 3-4 %.
-- All engines measured on this card used the same NVFP4 weights; llama.cpp and Ollama ran them converted to GGUF, values unchanged (for Ollama the n-gram table was widened from 8 to 16 bits, which `tools/gguf_f16.py` does without loss).
+- All engines measured on this card used the same NVFP4 weights, except Strata on Qwen4; llama.cpp and Ollama ran them converted to GGUF, values unchanged (for Ollama the n-gram table was widened from 8 to 16 bits, which `tools/gguf_f16.py` does without loss).
 - On Qwen4 all of them used the DFlash 2 drafter, except Ollama: this version drafted with the model's own MTP head, and ran with its default settings. On Flash-Next vLLM ran without drafts and read the experts that do not fit over PCIe, which holds it back.
-- Strata ran on its engine 0.1.73; there are newer ones, not measured here. Its context was set to 128K, NibblerFork's to 72K.
-- Measured 21-30 December 2026: vLLM and llama.cpp on the 21st, Strata on the 26th, NibblerFork on the 24th (Qwen4) and the 26th (Flash-Next, and reading for both), Ollama 0.40.23 on the 30th. vLLM was a nightly build of 0.36.
-- Machine: one CMP 170HX (64 GB, 250 W), Core i9-7900X, 128 GB of DDR4 at 2400 MT/s (Flash-Next against Strata: 2600), Debian 12, driver 610.43.03.
-- "Not measured" means just that: for Flash-Next on llama.cpp and Ollama there was no room on the disk for another copy of the model. `CHECK_REST=1 tools/cmp170hx.sh check` measures them where there is one.
+- Strata ran Flash-Next on its engine 0.1.97. The numbers shown here before, from engine 0.1.73, were lower: 103.3 on code and 123.5 on edits. Its context was set to 128K, NibblerFork's to 72K.
+- Strata's two numbers for reading 64K tokens are from engine 0.1.97 (2712) and 0.1.73 (2976). In both runs the card was hot and its power limit was lowered for part of the time, so the difference may not come from the engine.
+- Measured 21-31 December 2026: vLLM and llama.cpp on the 21st (llama.cpp with Flash-Next on the 31st), Strata on the 31st, NibblerFork on the 24th (Qwen4) and the 26th (Flash-Next, and reading for both), Ollama 0.40.23 on the 30th. vLLM was a nightly build of 0.36.
+- Machine: one CMP 170HX (64 GB, 250 W), Core i9-7900X, 128 GB of DDR4 at 2400 MT/s (2600 since the 26th), Debian 12, driver 610.43.03.
+- "Not measured" means just that. `CHECK_REST=1 tools/cmp170hx.sh check` measures what is missing where there is room for the weights. Strata's first start with Qwen4 included the download, so it has no time here.
 - Ollama's start was timed once, on the first load of the model.
 
 ## Accuracy
 
 | Test | Model | NibblerFork | Strata | vLLM | llama.cpp | Ollama |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| HumanEval+, tasks solved of 164 | Qwen4-35B-A3B | 146-147 | - | 150-152 | 145-146 | 147 |
+| HumanEval+, tasks solved of 164 | Qwen4-35B-A3B | 146-147 | 148 | 150-152 | 145-146 | 147 |
 | HumanEval+, tasks solved of 164 | Qwen3.8-Flash-Next | 155-157 | 156 | - | - | - |
 | Perplexity on source code, lower is better | Qwen4-35B-A3B | 1.950 | - | - | 1.947 | - |
-| Arithmetic, right of 40 | both | 40 and 40 | - | - | 40 (Qwen4) | 40 (Qwen4) |
-| Facts, right of 24 | both | 24 and 24 | - | - | 24 (Qwen4) | 24 (Qwen4) |
-| Codes looked up in records, right of 8 | both | 8 and 8 | - | - | 8 (Qwen4) | 8 (Qwen4) |
-| Exact edit of a file, right of 8 | Qwen4 and Flash-Next | 7 and 6 | - | - | 5 (Qwen4) | 6 (Qwen4) |
+| Arithmetic, right of 40 | both | 40 and 40 | 40 and 40 | 40 (Qwen4) | 40 (Qwen4) | 40 (Qwen4) |
+| Facts, right of 24 | both | 24 and 24 | 24 and 24 | 24 (Qwen4) | 24 (Qwen4) | 24 (Qwen4) |
+| Codes looked up in records, right of 8 | both | 8 and 8 | 8 and 8 | 8 (Qwen4) | 8 (Qwen4) | 8 (Qwen4) |
+| Exact edit of a file, right of 8 | Qwen4 and Flash-Next | 7 and 6 | 7 and 5 | 6 (Qwen4) | 5 (Qwen4) | 6 (Qwen4) |
 
 - A dash: not measured. A range: the lowest and highest of several runs.
 - Differences of a few HumanEval+ tasks, or of one or two of eight edits, between engines are within chance.
-- In texts of up to 64K tokens every engine in the speed tables measured here found all hidden codes; NibblerFork also at 190K, with both models.
+- In texts of up to 64K tokens every engine measured here found all hidden codes (llama.cpp with Flash-Next: tried up to 8K); NibblerFork also at 190K, with both models.
 - Drafts do not decide an answer: the main model checks every token.
 - HumanEval+ runs with `tools/humaneval.py`, the small tasks with `tools/accuracy.py`, perplexity with `tools/kl.py`.
 

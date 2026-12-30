@@ -96,7 +96,7 @@ def main():
             d = D[m]
             s = groups(d["model"], [(t[k], d["engines"], d[k]) for k in ("code", "edit", "four")], lang, t["note"].format(d["others_from"]))
             open(os.path.join(DIR, "%s.%s.svg" % (m, lang)), "w", encoding="utf-8").write(s)
-        s = groups(t["read"], [(t[m + "_read"], D[m]["engines"], D[m]["reading"]) for m in ("flash", "qwen4")], lang, t["note"].format(D["flash"]["others_from"]))
+        s = groups(t["read"], [(t[m + "_read"], D[m]["engines"], D[m]["reading"]) for m in ("flash", "qwen4")], lang, t["note"].format(D["reading_from"]))
         open(os.path.join(DIR, "reading.%s.svg" % lang), "w", encoding="utf-8").write(s)
         open(os.path.join(DIR, "progress.%s.svg" % lang), "w", encoding="utf-8").write(progress(lang))
     print("written: " + os.path.normpath(DIR))

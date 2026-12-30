@@ -415,9 +415,22 @@ def spec(url):
 def llama_flash(args, sizes, tag, more, drafts, exam=False):
     """Flash-Next on llama.cpp: it does not fit on the card, `more` says how its experts are shared out. One pool of context for the slots."""
     cmd = [args.llama, "--host", "127.0.0.1", "--port", str(args.port + 2), "-m", args.gguf_flash, "-fa", "on", "-np", "4", "-kvu", "-c", str(max(sizes) + 16384)] + more
+    if args.gguf_table:
+        cmd += ["--shard", args.gguf_table]
     if drafts:
         cmd += (["-md", args.gguf_mtp] if args.gguf_mtp else []) + ["--spec-type", "draft-mtp,ngram-mod", "--spec-draft-n-max", "3"]
-    return llama(args, sizes, tag, None, exam, cmd)
+    # Its fit leaves 1 GiB of the card free. The experts' cache and the drafts took more than that at work (measured 31 Dec 2026: out of
+    # memory at the first requests), so they start with more, and any that runs out is started again with still more.
+    r = None
+    for room in (3072, 6144, 10240) if drafts or "--moe-cache-fit" in more else (1024, 3072, 6144):
+        r = llama(args, sizes, "%s-%d" % (tag, room), None, exam, cmd + ["--fit-target", str(room)])
+        if not any("refused" in e or "no text came" in e or e == "did not start" for e in r["errors"]) or not wait_free(120):
+            break
+        print("it ended at work or did not start with %d MiB left free on the card" % room, flush=True)
+    else:
+        r["errors"] = ["did not start"]      # none of them held: first_that_starts goes on to the next way
+    r["room_mib"] = room
+    return r
 
 
 def exam_for(args, tag, wanted):
@@ -705,7 +718,7 @@ def main():
     ap.add_argument("--reading", action="store_true", help="only: both models reading, the kernels of prompt chunks before and after, stage by stage")
     ap.add_argument("--ollama", help="the ollama program: only Ollama is measured, with the models of its own library")
     ap.add_argument("--rest", action="store_true", help="only: what llama.cpp and Ollama were not asked yet: Flash-Next on llama.cpp, accuracy.py's tasks for Qwen4 there, and both models on Ollama from the same GGUF files")
-    ap.add_argument("--gguf-ollama", help="the GGUF of Qwen4 as Ollama takes it (tools/gguf_f16.py)"); ap.add_argument("--gguf-flash", help="first file of a GGUF of Flash-Next"); ap.add_argument("--gguf-mtp", help="its MTP drafter, if that is a file of its own")
+    ap.add_argument("--gguf-ollama", help="the GGUF of Qwen4 as Ollama takes it (tools/gguf_f16.py)"); ap.add_argument("--gguf-flash", help="first file of a GGUF of Flash-Next"); ap.add_argument("--gguf-table", help="its n-gram table, when that is a file of its own"); ap.add_argument("--gguf-mtp", help="its MTP drafter, if that is a file of its own")
     ap.add_argument("--strata-data", default="/mnt/1tbm2ssd/strata"); ap.add_argument("--strata-model", default="UD-Q5_K_XL")
     ap.add_argument("--strata-nvfp4", default=os.environ.get("STRATA_NVFP4"), help="also Strata on these NVFP4 weights: NVFP4-NVIDIA")
     ap.add_argument("--sizes", default="2000,8000,32000,64000"); ap.add_argument("--patience", type=int, default=240)
@@ -823,9 +836,9 @@ def main():
         what, q, f = os.environ.get("REST_WHAT") or "", [], []
         if args.llama and args.gguf and not what:
             q.append(("llama tasks", lambda: with_tasks("only", lambda: llama(args, [8000], "llama-tasks", "draft-dflash2,ngram-mod" if args.gguf_draft else None))))
-        if args.ollama and args.gguf_ollama and what != "strata":
+        if args.ollama and args.gguf_ollama and what in ("", "ollama"):
             q.append(("Ollama", lambda: with_tasks("with", lambda: ollama(args, sizes, "ollama-qwen4", "own-qwen4:latest", True, args.gguf_ollama, own4))))
-        if args.llama and args.gguf_flash and not what:
+        if args.llama and args.gguf_flash and what in ("", "flash"):
             ways = {"fixed": ["-fit", "on", "-b", "4096", "-ub", "2048"], "cache": ["--moe-cache-fit"]}      # layers in the RAM for good; the most used experts on the card
             seen, short = {}, [2000, 8000]
             def way(w):
@@ -836,7 +849,7 @@ def main():
                 print("experts: %s" % w, flush=True)
                 return with_tasks("with", lambda: first_that_starts(*[lambda d=d: llama_flash(args, sizes, "llama-flash-%s" % ("mtp" if d else "plain"), ways[w], d, slow) for d in (True, False)]))
             f = [("llama fixed", lambda: way("fixed")), ("llama cache", lambda: way("cache")), ("llama best", best)]
-        if args.ollama and args.gguf_flash and what != "strata":
+        if args.ollama and args.gguf_flash and not args.gguf_table and what in ("", "ollama"):
             f.append(("Ollama", lambda: with_tasks("with", lambda: ollama(args, sizes, "ollama-flash", "own-flash-next:latest", slow, args.gguf_flash, own_flash))))
         if what == "strata":      # both models on the Strata that is installed now, and the short tasks on vLLM
             dirs = [os.path.join(args.vllm, "models/qwen4-nvfp4-%d" % n) for n in (11, 4)] if args.vllm else []

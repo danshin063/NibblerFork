@@ -4,6 +4,8 @@
 #   tools/get-vllm.sh            installs it (several GB to download), or says that it is there
 #   tools/get-vllm.sh gguf       the Qwen4 checkpoint and its drafter as GGUF for llama.cpp, into the models folder (47 GB): experts NVFP4,
 #                                n-gram table FP8, the rest BF16, all values as they are (needs tools/flash-next.sh llama first)
+#   tools/get-vllm.sh gguf-flash the Flash-Next checkpoint as GGUF, every value as it is: the model with its MTP layer (84 GB) and the n-gram
+#                                table (52 GB), each on the drive that has room: the models folder or toolchain/gguf
 #   tools/get-vllm.sh folders    only makes the folders with the models as vLLM wants them (links to the weights, nothing copied)
 # Qwen4 needs vLLM 0.36, which is not released yet: one fixed nightly build is taken, so that every run measures the same program.
 # To remove it: delete the folder toolchain/vllm.
@@ -100,9 +102,45 @@ gguf() {
     fi
     ls -l "$out"
 }
+gguf_flash() {
+    local src=$models/qwen3.8-flash-next-nvfp4 lc=$tc/llama.cpp-b13526 py=$vllm/venv/bin/python a=$models/gguf b=$tc/gguf keep=15 back='' table='' d x fa fb nb=0 nt=0 same=0
+    for d in "$a" "$b"; do
+        [ ! -f "$d/flash-next-nvfp4.gguf" ] || back=$d
+        [ ! -f "$d/flash-next-ngram-fp8.gguf" ] || table=$d
+    done
+    if [ -n "$back" ] && [ -n "$table" ]; then echo "GGUF of Flash-Next: there already"; echo "model $back/flash-next-nvfp4.gguf"; echo "table $table/flash-next-ngram-fp8.gguf"; return; fi
+    [ -f "$lc/convert_hf_to_gguf.py" ] || die 'No llama.cpp yet: tools/flash-next.sh llama'
+    [ -x "$py" ] || die 'The converter needs the Python of tools/get-vllm.sh'
+    for x in config.json tokenizer.json model.safetensors.index.json model-fp8-mtp-ple.safetensors model-00010-of-00010.safetensors; do
+        [ -f "$src/$x" ] || die "$src/$x is missing: tools/flash-next.sh model nvfp4"
+    done
+    mkdir -p "$a" "$b"
+    for d in "$a" "$b"; do for x in flash-next-nvfp4 flash-next-ngram-fp8; do rm -f -- "${d:?}/$x.part"; done; done      # of a conversion that was stopped
+    fa=$(($(df -B1 --output=avail "$a" | tail -n 1) / 1000000000 - keep)); fb=$(($(df -B1 --output=avail "$b" | tail -n 1) / 1000000000 - keep))
+    [ "$(stat -c %d "$a")" != "$(stat -c %d "$b")" ] || same=1
+    [ -n "$back" ] || nb=84
+    [ -n "$table" ] || nt=52
+    if [ $((nb + nt)) -le "$fa" ]; then back=${back:-$a} table=${table:-$a}
+    elif [ $same = 0 ] && [ $nb -le "$fa" ] && [ $nt -le "$fb" ]; then back=${back:-$a} table=${table:-$b}
+    elif [ $same = 0 ] && [ $nb -le "$fb" ] && [ $nt -le "$fa" ]; then back=${back:-$b} table=${table:-$a}
+    else die "Not enough room: $((nb + nt)) GB to write, for use are $fa GB in $a and $fb GB in $b ($keep GB stay free on each)"; fi
+    export HF_HUB_OFFLINE=1 HOME=$vllm/home
+    if [ $nt != 0 ]; then
+        echo "the n-gram table into $table"
+        "$py" "$lc/convert_hf_to_gguf.py" --outtype auto --ple-only --outfile "$table/flash-next-ngram-fp8.part" "$src"
+        mv -- "$table/flash-next-ngram-fp8.part" "$table/flash-next-ngram-fp8.gguf"
+    fi
+    if [ $nb != 0 ]; then
+        echo "the model into $back"
+        "$py" "$lc/convert_hf_to_gguf.py" --outtype auto --no-ple --outfile "$back/flash-next-nvfp4.part" "$src"
+        mv -- "$back/flash-next-nvfp4.part" "$back/flash-next-nvfp4.gguf"
+    fi
+    echo "model $back/flash-next-nvfp4.gguf"; echo "table $table/flash-next-ngram-fp8.gguf"
+}
 case ${1:-} in
     gguf) gguf ;;
+    gguf-flash) gguf_flash ;;
     '') install; folders ;;
     folders) folders ;;
-    *) sed -n '2,9p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 2 ;;
+    *) sed -n '2,11p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

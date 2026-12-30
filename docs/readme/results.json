@@ -1,10 +1,180 @@
 {
  "comment": "The numbers behind the charts (tools/charts.py), the README and the presentations. tok/s; reports named by their time.",
- "flash": {"model": "Qwen3.8-Flash-Next", "report": "20261226-182340", "others_from": "2026-12-21, Strata 2026-12-26",
-  "engines": ["vLLM", "Strata", "NibblerFork"],
-  "code": [10.9, 103.3, 177.0], "prose": [10.8, 79.7, 110.5], "russian": [10.9, 70.8, 86.4], "edit": [10.8, 123.5, 245.3], "four": [12.6, 102.1, 199.2], "reading": [345, 2976, 2760], "reading_report": "20261226-221826", "humaneval": [null, 156, 155], "start_s": [365, 68, 82]},
- "qwen4": {"model": "Qwen4-35B-A3B", "report": "20261224-005325", "others_from": "2026-12-21, Ollama 2026-12-30",
-  "engines": ["Ollama", "llama.cpp", "vLLM", "NibblerFork"],
-  "code": [88.0, 123.9, 329.2, 329.5], "prose": [65.8, 69.1, 168.2, 195.0], "russian": [65.4, 59.5, 139.3, 152.4], "edit": [93.6, 261.1, 375.0, 809.1], "four": [142.1, 161.4, 576.3, 516.1], "reading": [2216, 3434, 9735, 6795], "reading_report": "20261226-231517", "humaneval": [147, 146, 152, 146], "start_s": [124, 10, 139, 21]},
- "progress": [["20261221-075809", 9.0, 19.7], ["20261223-015929", 40.9, 69.5], ["20261223-120233", 102.0, 140.9], ["20261223-140414", 120.5, 210.8], ["20261223-153741", 146.3, 220.0], ["20261223-183005", 164.3, 231.8], ["20261223-224849", 174.3, 246.6]]
+ "flash": {
+  "model": "Qwen3.8-Flash-Next",
+  "report": "20261226-182340",
+  "others_from": "vLLM 2026-12-21, Strata 2026-12-31",
+  "engines": [
+   "vLLM",
+   "Strata",
+   "NibblerFork"
+  ],
+  "code": [
+   10.9,
+   122.1,
+   177.0
+  ],
+  "prose": [
+   10.8,
+   94.1,
+   110.5
+  ],
+  "russian": [
+   10.9,
+   76.1,
+   86.4
+  ],
+  "edit": [
+   10.8,
+   149.1,
+   245.3
+  ],
+  "four": [
+   12.6,
+   131.9,
+   199.2
+  ],
+  "reading": [
+   345,
+   2976,
+   2760
+  ],
+  "reading_report": "20261226-221826",
+  "humaneval": [
+   null,
+   156,
+   155
+  ],
+  "start_s": [
+   365,
+   80,
+   82
+  ],
+  "reading_note": "Strata: 2976 on 2026-12-26 (engine 0.1.73), 2712 on 2026-12-31 (0.1.97), both partly at a lowered power limit; the better one is used",
+  "strata": {
+   "engine": "0.1.97",
+   "report": "20261231-010051"
+  },
+  "llama_cpp_no_drafts": {
+   "report": "20261231-021332",
+   "code": 32.8,
+   "prose": 32.8,
+   "russian": 32.8,
+   "edit": 32.6,
+   "four": 53.6,
+   "reading_8k": 689,
+   "start_s": 27
+  }
+ },
+ "qwen4": {
+  "model": "Qwen4-35B-A3B",
+  "report": "20261224-005325",
+  "others_from": "vLLM and llama.cpp 2026-12-21, Ollama 2026-12-30, Strata (its own weights) 2026-12-31",
+  "engines": [
+   "Ollama",
+   "llama.cpp",
+   "Strata",
+   "vLLM",
+   "NibblerFork"
+  ],
+  "code": [
+   88.0,
+   123.9,
+   198.4,
+   329.2,
+   329.5
+  ],
+  "prose": [
+   65.8,
+   69.1,
+   132.7,
+   168.2,
+   195.0
+  ],
+  "russian": [
+   65.4,
+   59.5,
+   117.5,
+   139.3,
+   152.4
+  ],
+  "edit": [
+   93.6,
+   261.1,
+   247.0,
+   375.0,
+   809.1
+  ],
+  "four": [
+   142.1,
+   161.4,
+   152.1,
+   576.3,
+   516.1
+  ],
+  "reading": [
+   2216,
+   3434,
+   6074,
+   9735,
+   6795
+  ],
+  "reading_report": "20261226-231517",
+  "humaneval": [
+   147,
+   146,
+   148,
+   152,
+   146
+  ],
+  "start_s": [
+   124,
+   10,
+   null,
+   139,
+   21
+  ],
+  "strata": {
+   "weights": "Ultra",
+   "report": "20261231-010051"
+  }
+ },
+ "progress": [
+  [
+   "20261221-075809",
+   9.0,
+   19.7
+  ],
+  [
+   "20261223-015929",
+   40.9,
+   69.5
+  ],
+  [
+   "20261223-120233",
+   102.0,
+   140.9
+  ],
+  [
+   "20261223-140414",
+   120.5,
+   210.8
+  ],
+  [
+   "20261223-153741",
+   146.3,
+   220.0
+  ],
+  [
+   "20261223-183005",
+   164.3,
+   231.8
+  ],
+  [
+   "20261223-224849",
+   174.3,
+   246.6
+  ]
+ ],
+ "reading_from": "vLLM and llama.cpp 2026-12-21, Strata 2026-12-26 (Flash-Next) and 2026-12-31 (Qwen4), Ollama 2026-12-30"
 }
