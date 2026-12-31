@@ -841,7 +841,8 @@ def main():
             q.append(("Ollama", lambda: with_tasks("with", lambda: ollama(args, sizes, "ollama-qwen4", "own-qwen4:latest", True, args.gguf_ollama, own4))))
         if args.llama and args.gguf_flash and what in ("", "flash"):
             # The most used experts on the card, and a share of the missing ones computed by the CPU instead of copied over PCIe. llama.cpp
-            # leaves that share at 0 and says it was not measured (docs/moe-cache.md); layers in the RAM for good were slower (31 Dec 2026).
+            # leaves that share at 0 and says it was not measured (docs/moe-cache.md). 31 Dec 2026: 0 was the fastest for one request, 50-95 % for
+            # four at once; drafts and layers in the RAM for good were slower.
             ways = {"cpu%d" % n: ["--moe-cache-fit"] + (["--moe-cache-cpu-share", "%.2f" % (n / 100)] if n else []) for n in (0, 50, 85, 95)}
             seen, short = {}, [2000]
             def pace(r):      # code and edits, one after the other
