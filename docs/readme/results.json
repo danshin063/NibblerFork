@@ -3,50 +3,59 @@
  "flash": {
   "model": "Qwen3.8-Flash-Next",
   "report": "20261226-182340",
-  "others_from": "vLLM 2026-12-21, Strata 2026-12-31",
+  "others_from": "vLLM 2026-12-21, llama.cpp and Strata 2026-12-31",
   "engines": [
    "vLLM",
+   "llama.cpp",
    "Strata",
    "NibblerFork"
   ],
   "code": [
    10.9,
+   35.4,
    122.1,
    177.0
   ],
   "prose": [
    10.8,
+   42.5,
    94.1,
    110.5
   ],
   "russian": [
    10.9,
+   43.2,
    76.1,
    86.4
   ],
   "edit": [
    10.8,
+   38.0,
    149.1,
    245.3
   ],
   "four": [
    12.6,
+   58.2,
    131.9,
    199.2
   ],
   "reading": [
    345,
+   745,
    2976,
    2760
   ],
   "reading_report": "20261226-221826",
   "humaneval": [
    null,
+   null,
    156,
    155
   ],
   "start_s": [
    365,
+   81,
    80,
    82
   ],
@@ -55,15 +64,28 @@
    "engine": "0.1.97",
    "report": "20261231-010051"
   },
-  "llama_cpp_no_drafts": {
-   "report": "20261231-021332",
-   "code": 32.8,
-   "prose": 32.8,
-   "russian": 32.8,
-   "edit": 32.6,
-   "four": 53.6,
-   "reading_8k": 689,
-   "start_s": 27
+  "llama_cpp": {
+   "report": "20261231-033634",
+   "way": "expert cache on the card, no drafts, CPU share of the cache misses at its default 0; reading: the run with MTP drafts",
+   "fixed_experts": {
+    "code": 32.8,
+    "prose": 32.8,
+    "russian": 32.8,
+    "edit": 32.7,
+    "four": 53.6,
+    "reading_8k": 689,
+    "start_s": 24
+   },
+   "cache_and_mtp": {
+    "code": 33.8,
+    "prose": 29.9,
+    "russian": 31.5,
+    "edit": 32.9,
+    "four": 42.3,
+    "reading_64k": 745,
+    "start_s": 75
+   },
+   "humaneval_note": "not finished: out of card memory after 52 minutes"
   }
  },
  "qwen4": {
@@ -176,5 +198,5 @@
    246.6
   ]
  ],
- "reading_from": "vLLM and llama.cpp 2026-12-21, Strata 2026-12-26 (Flash-Next) and 2026-12-31 (Qwen4), Ollama 2026-12-30"
+ "reading_from": "2026-12-21 to 2026-12-31"
 }

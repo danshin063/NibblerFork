@@ -83,7 +83,7 @@ def progress(lang):
                 line = (line + " " + w).strip()
         for k, l in enumerate(lines + [line]):
             out.append(text(x, y0 + 20 + 15 * k, l, 12, SOFT, 400, "middle"))
-    strata = D["flash"]["code"][1]
+    strata = D["flash"]["code"][D["flash"]["engines"].index("Strata")]
     y = y0 - H * strata / top
     out += ['<path d="M%d %.1fh%d" stroke="%s" stroke-width="1.5" stroke-dasharray="6 4"/>' % (x0, y, W, SOFT), '<rect x="%d" y="%.1f" width="130" height="18" fill="%s"/>' % (x0 + 4, y - 21, PAPER), text(x0 + 6, y - 7, t["strata"] + num(strata, lang), 12, SOFT, 600)]
     return page(900, 408, out, t["progress"])

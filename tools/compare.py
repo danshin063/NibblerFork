@@ -212,6 +212,8 @@ def measure(run, sizes, patience, exam=None):
             out["back"] = {"first_s": b["first_s"], "right": right(b["text"], codes, picks3), "other_right": right(a["text"], codes2, picks2)}
             print("  back to the long text after another of %d tokens (codes %s): first token after %.2f s, codes %s" % (
                 a["read"], "right" if out["back"]["other_right"] else "WRONG", b["first_s"], "right" if out["back"]["right"] else "WRONG"), flush=True)
+    if TASKS == ["with"]:      # before the long exam: a server that dies in it does not take them along
+        tasks(run, out)
     if exam:
         h = out["humaneval"] = humaneval.run(run, exam[0], exam[1])
         print("  HumanEval+: %s of %d, %.0f s, %d tokens%s" % (h.get("passed", "not judged (no bwrap)"), h["tasks"], h["seconds"], h["tokens"],
@@ -220,8 +222,6 @@ def measure(run, sizes, patience, exam=None):
             out["errors"].append("HumanEval+: %d requests failed" % h["lost"])
         if FINAL:
             tasks(run, out)
-    if TASKS == ["with"]:
-        tasks(run, out)
     return out
 
 
@@ -420,9 +420,10 @@ def llama_flash(args, sizes, tag, more, drafts, exam=False):
     if drafts:
         cmd += (["-md", args.gguf_mtp] if args.gguf_mtp else []) + ["--spec-type", "draft-mtp,ngram-mod", "--spec-draft-n-max", "3"]
     # Its fit leaves 1 GiB of the card free. The experts' cache and the drafts took more than that at work (measured 31 Dec 2026: out of
-    # memory at the first requests), so they start with more, and any that runs out is started again with still more.
+    # memory at the first requests; with 3 GiB left free, after 50 minutes of HumanEval+), so they start with more, and any that runs out is
+    # started again with still more.
     r = None
-    for room in (3072, 6144, 10240) if drafts or "--moe-cache-fit" in more else (1024, 3072, 6144):
+    for room in (6144, 10240) if exam else (3072, 6144, 10240) if drafts or "--moe-cache-fit" in more else (1024, 3072, 6144):
         r = llama(args, sizes, "%s-%d" % (tag, room), None, exam, cmd + ["--fit-target", str(room)])
         if not any("refused" in e or "no text came" in e or e == "did not start" for e in r["errors"]) or not wait_free(120):
             break
@@ -839,16 +840,27 @@ def main():
         if args.ollama and args.gguf_ollama and what in ("", "ollama"):
             q.append(("Ollama", lambda: with_tasks("with", lambda: ollama(args, sizes, "ollama-qwen4", "own-qwen4:latest", True, args.gguf_ollama, own4))))
         if args.llama and args.gguf_flash and what in ("", "flash"):
-            ways = {"fixed": ["-fit", "on", "-b", "4096", "-ub", "2048"], "cache": ["--moe-cache-fit"]}      # layers in the RAM for good; the most used experts on the card
-            seen, short = {}, [2000, 8000]
+            # The most used experts on the card, and a share of the missing ones computed by the CPU instead of copied over PCIe. llama.cpp
+            # leaves that share at 0 and says it was not measured (docs/moe-cache.md); layers in the RAM for good were slower (31 Dec 2026).
+            ways = {"cpu%d" % n: ["--moe-cache-fit"] + (["--moe-cache-cpu-share", "%.2f" % (n / 100)] if n else []) for n in (0, 50, 85, 95)}
+            seen, short = {}, [2000]
+            def pace(r):      # code and edits, one after the other
+                v = [((r or {}).get(k) or {}).get("tok_s", 0) for k in ("code", "edit")]
+                return 2 / sum(1 / x for x in v) if all(v) else 0.0
+            def fastest():
+                return max(ways, key=lambda k: pace(seen.get(k)))
             def way(w):
                 seen[w] = llama_flash(args, short, "llama-flash-" + w, ways[w], False)
                 return seen[w]
-            def best():      # the faster of the two sharings, with drafts; without them when they do not start
-                w = max(ways, key=lambda k: (seen.get(k) or {}).get("code", {}).get("tok_s", 0))
-                print("experts: %s" % w, flush=True)
-                return with_tasks("with", lambda: first_that_starts(*[lambda d=d: llama_flash(args, sizes, "llama-flash-%s" % ("mtp" if d else "plain"), ways[w], d, slow) for d in (True, False)]))
-            f = [("llama fixed", lambda: way("fixed")), ("llama cache", lambda: way("cache")), ("llama best", best)]
+            def mtp():
+                seen["mtp"] = llama_flash(args, short, "llama-flash-mtp", ways[fastest()], True)
+                return seen["mtp"]
+            def best():      # the fastest share, with drafts only when they were faster; without them when they do not start
+                w = fastest()
+                d = pace(seen.get("mtp")) > pace(seen.get(w))
+                print("fastest: %s, %s" % (w, "with drafts" if d else "without drafts"), flush=True)
+                return with_tasks("with", lambda: first_that_starts(*[lambda d=d: llama_flash(args, sizes, "llama-flash-best-%s" % ("mtp" if d else "plain"), ways[w], d, slow) for d in ((True, False) if d else (False,))]))
+            f = [("llama " + w, lambda w=w: way(w)) for w in ways] + [("llama mtp", mtp), ("llama best", best)]
         if args.ollama and args.gguf_flash and not args.gguf_table and what in ("", "ollama"):
             f.append(("Ollama", lambda: with_tasks("with", lambda: ollama(args, sizes, "ollama-flash", "own-flash-next:latest", slow, args.gguf_flash, own_flash))))
         if what == "strata":      # both models on the Strata that is installed now, and the short tasks on vLLM

@@ -27,15 +27,15 @@ Tokens per second, more is better; the best value of a row on the CMP 170HX is b
 
 ### Qwen3.8-Flash-Next
 
-| | NibblerFork | Original Nibbler | Strata | vLLM | llama.cpp, no drafts ² | Ollama |
+| | NibblerFork | Original Nibbler | Strata | vLLM | llama.cpp ² | Ollama |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Writing new code | **177.0** | N/A | 122.1 | 10.9 | 32.8 | not measured |
-| Editing a file | **245.3** | N/A | 149.1 | 10.8 | 32.6 | not measured |
-| Prose | **110.5** | N/A | 94.1 | 10.8 | 32.8 | not measured |
-| Russian text | **86.4** | N/A | 76.1 | 10.9 | 32.8 | not measured |
-| Four requests at once | **199.2** | N/A | 131.9 | 12.6 | 53.6 | not measured |
-| Reading a prompt of 62-64K tokens | 2760 | N/A | 2712-**2976** | 345 | not measured | not measured |
-| Start, seconds (less is better) | 82 | N/A | 80 | 365 | **27** | not measured |
+| Writing new code | **177.0** | N/A | 122.1 | 10.9 | 35.4 | not measured |
+| Editing a file | **245.3** | N/A | 149.1 | 10.8 | 38.0 | not measured |
+| Prose | **110.5** | N/A | 94.1 | 10.8 | 42.5 | not measured |
+| Russian text | **86.4** | N/A | 76.1 | 10.9 | 43.2 | not measured |
+| Four requests at once | **199.2** | N/A | 131.9 | 12.6 | 58.2 | not measured |
+| Reading a prompt of 62-64K tokens | 2760 | N/A | 2712-**2976** | 345 | 745 | not measured |
+| Start, seconds (less is better) | 82 | N/A | **80** | 365 | 81 | not measured |
 
 ### Qwen4-35B-A3B
 
@@ -54,8 +54,9 @@ and does not run on a CMP 170HX. Its numbers are the author's, from the [benchma
 (read on 30 December 2026): a laptop with the RTX Spark, tests of its own at temperature 1.0, the server's own timings. A range covers several tests of a kind (prose: the mean of six).
 N/A: the original has no published data for Qwen3.8-Flash-Next; support for this model was added in this fork.
 
-² **A first number for llama.cpp, not its best.** It ran without drafts, with part of the experts fixed in RAM. Its cache for the busiest experts and its MTP drafts ran out of card memory
-at the default reserve; they will be measured with a larger one.
+² **llama.cpp can probably do better here.** It kept the busiest experts in its cache on the card and copied the missing ones over PCIe, its default. It can let the CPU compute part of them,
+as NibblerFork does; that setting has to be tuned by hand and has not been tried yet. The column shows the run without drafts, because its MTP drafts made it slower (33.8 on code, 32.9 on edits).
+Reading 64K tokens was measured only in the run with drafts. With part of the experts fixed in RAM instead of the cache it wrote 33 tok/s and started in 24 s.
 
 ³ **Strata has no NVFP4 build of Qwen4-35B-A3B.** It ran its own "Ultra" weights, so this column compares other files, not the engines alone. With DFlash 2 it answers one request at a time.
 
@@ -88,7 +89,8 @@ at the default reserve; they will be measured with a larger one.
 
 - A dash: not measured. A range: the lowest and highest of several runs.
 - Differences of a few HumanEval+ tasks, or of one or two of eight edits, between engines are within chance.
-- In texts of up to 64K tokens every engine measured here found all hidden codes (llama.cpp with Flash-Next: tried up to 8K); NibblerFork also at 190K, with both models.
+- In texts of up to 64K tokens every engine measured here found all hidden codes; NibblerFork also at 190K, with both models.
+- llama.cpp has no HumanEval+ result with Flash-Next: it ran out of card memory after 52 minutes, before the last tasks.
 - Drafts do not decide an answer: the main model checks every token.
 - HumanEval+ runs with `tools/humaneval.py`, the small tasks with `tools/accuracy.py`, perplexity with `tools/kl.py`.
 
