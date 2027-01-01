@@ -182,6 +182,9 @@ struct Settings {
     std::string drafter_dir;        // the DFlash 2 drafter folder
     std::string w4_file;            // the dense_w4 side file (NIBBLER_W4_FILE overrides it); empty: the engine's default
     int32_t max_context = 524288;
+    int32_t max_grown_context = 0;  // > max_context: the window doubles whenever a conversation reaches its end, up to
+                                    // this (src/engine/ctxgrow.h); 0: it stays as it is
+    double grow_keep_gib = 4;       // a step of that growth leaves this much of the RAM free
     int32_t slots = 8;
     double kv_gib = 0;              // the KV pool (the conversation cache) in GiB; 0: auto, from the free GPU share
     int32_t prompt_chunk = 0;       // largest prompt chunk in rows; 0: the engine's default (8,192). 16,384 reads long
@@ -275,6 +278,9 @@ public:
     virtual void cancel(SlotId) = 0;
     // Any thread: a copy of the snapshot the launch thread published last.
     virtual StatusSnapshot status() const = 0;
+    // Any thread: the longest conversation a request may ask for now: the window, or what it can grow to with the RAM that is
+    // free (Settings::max_grown_context). StatusSnapshot::n_ctx is the window as it is.
+    virtual int32_t context_reach() const { return status().n_ctx; }
     // M4 addition: true if submit() honours RequestSpec::think. The default keeps every engine working: the server
     // then ends the thinking itself with a second pass, which the conversation cache (A17) makes cheap.
     virtual bool think_control() const { return false; }

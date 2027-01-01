@@ -88,6 +88,7 @@ public:
         j.end_obj().key("usage").obj().kv_int("input_tokens", e.prompt_tokens - e.cached_tokens);
         j.kv_int("cache_read_input_tokens", e.cached_tokens).kv_int("output_tokens", e.completion_tokens).end_obj();
         if (!e.timings.empty()) j.key("timings").raw(e.timings);
+        if (!e.limit.empty()) j.key("limit_error").raw(e.limit);
         j.end_obj();
         sse(out, "message_delta", s);
         sse(out, "message_stop", R"({"type": "message_stop"})");
@@ -121,6 +122,7 @@ public:
         j.key("usage").obj().kv_int("input_tokens", e.prompt_tokens - e.cached_tokens).kv_int("output_tokens", e.completion_tokens);
         j.kv_int("cache_read_input_tokens", e.cached_tokens).end_obj();
         if (!e.timings.empty()) j.key("timings").raw(e.timings);
+        if (!e.limit.empty()) j.key("limit_error").raw(e.limit);
         j.end_obj();
         return s;
     }
@@ -291,7 +293,8 @@ public:
     }
 
     void finish(std::string& out, const EndInfo& e) override {
-        const bool length = e.reason == "length";
+        const bool length = e.reason == "length" || !e.limit.empty();
+        limit_ = e.limit;
         const bool unfinished = open_ && (items_.back().type == Type::call || items_.back().type == Type::custom);
         close(out, length || unfinished ? "incomplete" : "completed");
         usage_.clear();
@@ -399,6 +402,7 @@ private:
         j.key("top_p").raw(top_p_).key("top_logprobs").raw(top_logprobs_).kv("truncation", "disabled");
         j.key("usage").raw(usage_.empty() ? "null" : usage_).kv_null("user").key("metadata").raw(metadata_);
         if (completed_at_ > 0) j.kv_int("completed_at", completed_at_);
+        if (!limit_.empty()) j.key("limit_error").raw(limit_);
         j.end_obj();
         return s;
     }
@@ -468,7 +472,7 @@ private:
     std::string id_, model_;
     int64_t prompt_, created_ = 0, completed_at_ = 0, seq_ = 0;
     std::string instructions_, max_output_, parallel_, temperature_, tool_choice_, top_p_, top_logprobs_, tools_,
-        metadata_, text_, reasoning_, usage_, error_;
+        metadata_, text_, reasoning_, usage_, error_, limit_;
     std::string status_ = "in_progress";
     bool incomplete_ = false, open_ = false;
     std::vector<Item> items_;

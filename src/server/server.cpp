@@ -155,7 +155,6 @@ void send_error(net::Response& res, int status, std::string_view type, std::stri
 ApiServer::Impl::Impl(const ServerConfig& c, Engine& e, const text::Tokenizer& t, TowerBackend* tower)
     : cfg(c), engine(e), tok(t), encoder(t, encoder_options(c)), metrics(unix_now()), vision(c.vision, tower),
       since(unix_now()), http(net_config(c)) {
-    n_ctx = engine.status().n_ctx;
     // The server's own names for the Host check: the listen address, the loopback names, this PC's name (and its
     // mDNS name); host.docker.internal when containers can reach it (bound beyond loopback).
     for (const char* n : {"localhost", "127.0.0.1", "::1"}) host_names.insert(n);
@@ -314,7 +313,7 @@ void ApiServer::Impl::dispatch(net::Request& req, net::Response& res) {
 void ApiServer::Impl::health(net::Response& res) {
     std::string s;
     JsonOut j(s);
-    j.obj().kv("status", "ok").kv_int("max_context", n_ctx).kv("model", cfg.model_id).kv_bool("images", vision.images());
+    j.obj().kv("status", "ok").kv_int("max_context", engine.context_reach()).kv_int("context_window", engine.status().n_ctx).kv("model", cfg.model_id).kv_bool("images", vision.images());
     j.kv_bool("image_fetch", vision.image_fetch());
     j.kv_bool("api_key", !cfg.api_key.empty()).kv_bool("loaded", true).kv_bool("loading", false).kv("service", "nibbler");
     j.kv_null("percent").kv_null("swap").end_obj();
@@ -325,7 +324,7 @@ void ApiServer::Impl::props(net::Response& res) {
     const StatusSnapshot st = engine.status();
     std::string s;
     JsonOut j(s);
-    j.obj().key("default_generation_settings").obj().kv_int("n_ctx", n_ctx).key("params").obj();
+    j.obj().key("default_generation_settings").obj().kv_int("n_ctx", engine.context_reach()).key("params").obj();
     j.kv_num("temperature", 1.0).kv_num("top_p", 0.95).kv_int("top_k", 20).kv_int("n_predict", -1).end_obj().end_obj();
     j.kv_int("total_slots", st.total_slots).kv("model_alias", cfg.model_id);
     j.kv("chat_template", "qwen4 encoder (src/chat, from encoding_qwen4.py)");
@@ -338,7 +337,7 @@ void ApiServer::Impl::props(net::Response& res) {
     j.key("nibbler").obj().kv("version", kVersion).key("capabilities").arr().str("logprobs");
     if (vision.images()) j.str("vision");
     if (vision.video()) j.str("video");
-    j.end_arr().end_obj();
+    j.end_arr().kv_int("max_tokens", cfg.max_tokens).kv_num("max_time", cfg.max_time).end_obj();   // 0: no limit
     j.end_obj();
     send_json(res, 200, s);
 }
@@ -355,7 +354,7 @@ void ApiServer::Impl::slots(net::Response& res) {
         const bool busy = row.request != 0;
         const auto it = busy ? active.find(row.request) : active.end();
         const ActiveRequest* a = it != active.end() ? &it->second : nullptr;
-        j.obj().kv_int("id", r).kv_int("n_ctx", n_ctx).kv_bool("is_processing", busy).kv("state", slot_state(row.state));
+        j.obj().kv_int("id", r).kv_int("n_ctx", st.n_ctx).kv_bool("is_processing", busy).kv("state", slot_state(row.state));
         if (a) j.kv("api", a->api).kv("model", a->model);
         else j.kv_null("api").kv_null("model");
         j.kv_num("tok_s", busy ? round_to(row.tok_s, 1) : 0.0).kv_int("generated", busy ? row.generated : 0);
@@ -391,7 +390,7 @@ void ApiServer::Impl::models(net::Response& res, std::string_view id) {
     JsonOut r(row);
     r.obj().kv("id", cfg.model_id).kv("object", "model").kv_int("created", static_cast<int64_t>(since)).kv("owned_by", "nibbler");
     r.key("status").obj().kv("value", "loaded").end_obj().kv_bool("asleep", false);
-    r.key("meta").obj().kv_int("n_ctx", n_ctx).end_obj();
+    r.key("meta").obj().kv_int("n_ctx", engine.context_reach()).end_obj();
     r.key("architecture").obj().key("input_modalities").arr().str("text");
     if (vision.images()) r.str("image");
     if (vision.video()) r.str("video");

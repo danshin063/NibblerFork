@@ -73,6 +73,9 @@ public:
     // salt: the request's cache_salt, as find()
     bool prepare(std::span<const int32_t> ids, int limit, int read_pages, bool* ready, std::string* error,
                  std::string_view salt = {});
+    // After prepare() said ready: the free KV pages that were missing to bring a conversation back from the host tier, or to fork the one
+    // it found; 0: none were. A pool that can grow (Core::grow) grows first, then prepare() is called again.
+    int wants() const { return wants_; }
     bool wait_copies(std::string* error);
     // Tests: every idle conversation to the host tier (waits for the copies). False on a copy error.
     bool evict_all_to_host(std::string* error);
@@ -156,6 +159,8 @@ private:
     std::vector<int> host_free_;     // free blocks
     std::vector<Drain> drains_;      // fence order
     Restore restore_;
+    int host_keep_ = -1;             // host conversation that host_alloc leaves alone: prepare() is about to bring it back
+    int wants_ = 0;
 };
 
 }  // namespace fp4::engine

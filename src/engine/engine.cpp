@@ -56,6 +56,8 @@ engine::CoreOptions core_options(const Settings& s) {
     if (!s.w4_file.empty()) o.w4_file = s.w4_file;
     o.slots = std::clamp(s.slots, 1, engine::kMaxWindowSlots);
     o.max_context = std::max(256, s.max_context / 256 * 256);
+    o.grow_context = std::max(0, s.max_grown_context / 256 * 256);
+    o.grow_keep_gib = std::max(0.0, s.grow_keep_gib);
     o.kv_gib = s.kv_gib > 0 ? s.kv_gib : 0.0;   // 0: auto (memplan.h kKvAuto*)
     if (s.prompt_chunk > 0) o.prompt_chunk = s.prompt_chunk;   // Core::open refuses a non-bucket
     if (s.prompt_r16) o.prompt_r16 = 1;   // else -1: NIBBLER_PROMPT_R16 decides (default off)
@@ -271,6 +273,17 @@ public:
         return snap_;
     }
 
+    int32_t context_reach() const override {
+        engine::GrowState g;
+        {
+            std::lock_guard lock(snap_mu_);
+            if (growth_.ceiling <= growth_.window) return snap_.n_ctx;
+            g = growth_;
+        }
+        auto m = gpu::system_memory();
+        return m ? engine::growth_reach(g, static_cast<double>(m->ram_free)) : g.window;
+    }
+
     bool think_control() const override { return think_control_; }
 
     size_t routes(uint64_t since, std::span<RouteRecord> out, RouteRead* read) const override {
@@ -303,7 +316,7 @@ private:
                          info.snapshots_auto ? snap_next : info.snapshots, info.snapshots);
             std::fflush(stderr);
         }
-        n_ctx_ = std::min(core_->max_context(), core_->kv_tokens());
+        n_ctx_ = std::min(core_->context(), core_->kv_tokens());
         cache_ = std::make_unique<engine::ConvCache>(*core_);
         engine::BatchConfig bc;
         // snapshots along long reads (README "Snapshots along long reads"): the setting, else NIBBLER_SNAP_STRIDE, else off
@@ -365,7 +378,7 @@ private:
         cfg.sampling.repetition = r->sampling.pen.repetition, cfg.sampling.last_n = r->sampling.pen.last_n;
         cfg.stop_ids = r->stop_ids;
         cfg.max_tokens = r->max_tokens;
-        cfg.n_ctx = n_ctx_;
+        cfg.n_ctx = core_->growth().ceiling > 0 ? 0 : n_ctx_;   // 0: the window as it grows
         cfg.think = r->think;
         // the server samples with speculative sampling (design A14, the user's choice 2026-12-08: about +7 % in think
         // mode, a seed no longer repeats the text); NIBBLER_SPEC=match brings back seed-exact output
@@ -443,6 +456,8 @@ private:
     void publish() {
         StatusSnapshot s;
         s.round = round_;
+        const engine::GrowState grow = core_ ? core_->growth() : engine::GrowState{};
+        if (grow.ceiling > 0) n_ctx_ = grow.window;
         s.n_ctx = n_ctx_;
         s.total_slots = batch_ ? batch_->slots() : 0;
         {
@@ -470,7 +485,7 @@ private:
             st.read_ms = v.read_ms;
         }
         std::lock_guard lock(snap_mu_);
-        snap_ = s;
+        snap_ = s, growth_ = grow;
     }
 
     Settings settings_;
@@ -497,6 +512,7 @@ private:
     std::atomic<uint64_t> next_id_{1};
     mutable std::mutex snap_mu_;
     StatusSnapshot snap_;
+    engine::GrowState growth_;      // as published last
 };
 
 }  // namespace

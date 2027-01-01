@@ -297,7 +297,7 @@ std::vector<int> ConvCache::host_alloc(int n) {
     while (static_cast<int>(host_free_.size()) < n) {
         int best = -1;
         for (size_t h = 0; h < host_.size(); ++h)
-            if (host_[h].used && static_cast<int>(h) != restore_.host &&
+            if (host_[h].used && static_cast<int>(h) != restore_.host && static_cast<int>(h) != host_keep_ &&
                 (best < 0 || host_[h].stamp < host_[static_cast<size_t>(best)].stamp))
                 best = static_cast<int>(h);
         if (best < 0) return {};
@@ -430,6 +430,7 @@ bool ConvCache::evict_all_to_host(std::string* error) {
 bool ConvCache::prepare(std::span<const int32_t> ids, int limit, int read_pages, bool* ready, std::string* error,
                         std::string_view salt) {
     *ready = true;
+    wants_ = 0;
     if (!host_on_) return true;
     if (!collect(true, error)) return false;
     if (restore_.host >= 0) {   // this request's restore is still in flight
@@ -447,12 +448,14 @@ bool ConvCache::prepare(std::span<const int32_t> ids, int limit, int read_pages,
             if (s.pos <= upto && s.pos > hpos) hpos = s.pos, hb = static_cast<int>(h);
     }
     if (hb >= 0 && hpos > g.pos && static_cast<int>(host_[static_cast<size_t>(hb)].blocks.size()) >= (hpos + 255) / 256) {
-        HostConv& v = host_[static_cast<size_t>(hb)];
         const int np = (hpos + 255) / 256;
         int ns = 0;
-        for (const HostSnap& s : v.snaps) ns += s.pos <= hpos;
+        for (const HostSnap& s : host_[static_cast<size_t>(hb)].snaps) ns += s.pos <= hpos;
         // room in the GPU pool: idle conversations go to the host tier, their copies beside the rounds
+        host_keep_ = hb;   // they never push out the one that is coming back
         while ((core_.kv_free_pages() + coming_pages() < np || free_entries() < ns) && evict_lru(-1, 0)) {}
+        host_keep_ = -1;
+        HostConv& v = host_[static_cast<size_t>(hb)];   // only now: an eviction may have moved host_
         int fe = 0;
         for (int r : snap_ref_) fe += r == 0;
         if (core_.kv_free_pages() >= np && fe >= ns) {
@@ -480,12 +483,15 @@ bool ConvCache::prepare(std::span<const int32_t> ids, int limit, int read_pages,
             *ready = false;
             return true;
         }
-        // the GPU pool cannot take it (running requests hold it): this read goes without it
+        // the GPU pool cannot take it (running requests hold it): this read goes without it, unless the pool can grow
+        if (core_.kv_free_pages() < np) wants_ = np;
     }
     // the read's pages beyond what the resume brings: idle conversations go to the host tier beside the rounds
     const int need = read_pages - (g.conv >= 0 ? (g.pos + 255) / 256 - (g.pos % 256 ? 1 : 0) : 0);
     while (core_.kv_free_pages() + coming_pages() < need && evict_lru(g.conv, 0)) {}
     if (core_.kv_free_pages() < need && !drains_.empty()) *ready = false;
+    // a fork inside a page copies that page (Core::resume): without a free one the request would fail
+    if (*ready && !wants_ && g.conv >= 0 && !g.takeover && g.pos % 256 && core_.kv_free_pages() < 1) wants_ = 1;
     return true;
 }
 

@@ -727,11 +727,13 @@ void FakeEngine::set_speed(double decode_tok_s, double prompt_tok_s) {
     impl_->prompt_tok_s.store(std::max(1.0, prompt_tok_s));
 }
 
+int32_t FakeEngine::context_reach() const { return std::max(impl_->opt.n_ctx, impl_->opt.reach); }
+
 Result<SlotId> FakeEngine::submit(const RequestSpec& spec, Sink* sink) {
     if (!sink) return std::unexpected(Error{"no sink"});
     if (spec.ids.empty()) return std::unexpected(Error{"empty prompt"});
     if (spec.max_tokens <= 0) return std::unexpected(Error{"max_tokens must be positive"});
-    if (static_cast<int64_t>(spec.ids.size()) + spec.max_tokens > impl_->opt.n_ctx)
+    if (static_cast<int64_t>(spec.ids.size()) + spec.max_tokens > context_reach())
         return std::unexpected(Error{"the request does not fit into the context"});
     // RequestSpec::media's rules (engine_api.h), checked as the real engine checks them.
     constexpr int32_t kImagePad = 248056, kVideoPad = 248057;

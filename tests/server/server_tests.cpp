@@ -1,6 +1,6 @@
 // server_tests.cpp - the server's tests: the HTTP API with the FakeEngine, over real sockets.
 // usage: server_tests [model dir] [golden] [routes] [errors] [stream] [cancel] [parallel] [curl] [dialects] [details]
-//        [order] [think] [security] [curl2] [agents] [dashboard] [vision] [fetch] [modelview] [salt]   (none: all)
+//        [order] [think] [security] [curl2] [agents] [dashboard] [vision] [fetch] [modelview] [salt] [limits]   (none: all)
 #include "src/model/devdirs.h"
 #include <cstring>
 #include <string>
@@ -11,8 +11,8 @@ int main(int argc, char** argv) {
     using namespace fp4::server::test;
     const char* names[] = {"golden", "routes",  "errors", "stream", "cancel",   "parallel", "curl",
                            "dialects", "details", "order", "think", "security", "curl2", "agents", "dashboard", "vision",
-                           "fetch", "modelview", "salt"};
-    constexpr int kSections = 19;
+                           "fetch", "modelview", "salt", "limits"};
+    constexpr int kSections = 20;
     bool want[kSections] = {};
     bool any = false;
     std::string model = ::fp4::model::dev_model_dir();
@@ -35,7 +35,7 @@ int main(int argc, char** argv) {
     const std::string repo = FP4_REPO_DIR;
     if (want[0]) test_golden(tok, repo);
     if (want[1]) test_routes(tok, repo);
-    if (want[2]) test_errors(tok);
+    if (want[2]) test_errors(tok), test_growing_context(tok);
     if (want[3]) test_stream(tok, repo);
     if (want[4]) test_cancel(tok);
     if (want[5]) test_parallel(tok);
@@ -52,6 +52,7 @@ int main(int argc, char** argv) {
     if (want[16]) test_fetch(tok, repo);
     if (want[17]) test_model_view(tok);
     if (want[18]) test_cache_salt(tok);
+    if (want[19]) test_limits(tok);
     std::printf("server_tests: %lld checks, %lld failed (%.1f s)\n", g_tally.checks, g_tally.fails, (now_ms() - t0) / 1000);
     return g_tally.fails == 0 ? 0 : 1;
 }

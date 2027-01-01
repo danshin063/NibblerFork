@@ -194,6 +194,43 @@ std::vector<int> ExpertMover::lend_end() {
     return had;
 }
 
+ExpertMover::Shrink ExpertMover::shrink(int card_blocks) const {
+    Shrink s;
+    s.card_blocks = card_blocks;
+    const int spares = static_cast<int>(card_spare_.size()), go = card_blocks_ - card_blocks;
+    if (go < 0 || !moves_.empty() || lent_n_ > 0 || card_blocks <= spares) return s;
+    std::vector<int> on;
+    for (int i = 0; i < static_cast<int>(place_.size()); ++i)
+        if (place_[static_cast<size_t>(i)].card) on.push_back(i);
+    if (static_cast<int>(on.size()) != card_blocks_ - spares) return s;
+    std::sort(on.begin(), on.end(), [&](int a, int b) {
+        const auto x = static_cast<size_t>(a), y = static_cast<size_t>(b);
+        return heat_[x] != heat_[y] ? heat_[x] < heat_[y] : total_[x] != total_[y] ? total_[x] < total_[y] : a < b;
+    });
+    std::vector<int> free;
+    for (const int b : card_spare_)
+        if (b < card_blocks) free.push_back(b);
+    for (int k = 0; k < go; ++k) {
+        const int e = on[static_cast<size_t>(k)];
+        const Place at = place_[static_cast<size_t>(e)];
+        s.out.push_back({e, at, {false, ram_blocks_ + k}});
+        if (at.block < card_blocks) free.push_back(at.block);
+    }
+    size_t used = 0;
+    for (size_t k = static_cast<size_t>(go); k < on.size(); ++k)
+        if (const Place at = place_[static_cast<size_t>(on[k])]; at.block >= card_blocks) s.within.push_back({on[k], at, {true, free[used++]}});
+    s.spare.assign(free.begin() + static_cast<std::ptrdiff_t>(used), free.end());
+    s.ok = true;
+    return s;
+}
+
+void ExpertMover::shrunk(const Shrink& s) {
+    for (const auto* v : {&s.out, &s.within})
+        for (const Move& m : *v) place_[static_cast<size_t>(m.expert)] = m.to;
+    card_spare_ = s.spare;
+    card_blocks_ = s.card_blocks, ram_blocks_ += static_cast<int>(s.out.size());
+}
+
 namespace {
 struct Header {
     char magic[8];

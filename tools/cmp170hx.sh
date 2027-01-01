@@ -28,6 +28,9 @@
 #   tools/cmp170hx.sh kernels                each kernel family against its references (model files: RadixArk's checkpoint)
 #   tools/cmp170hx.sh server                 starts the server, sends it three prompts, stops it
 #   tools/cmp170hx.sh stress [minutes]       pictures, video, 8 requests at once, long prompts, then a mixed load (10 minutes)
+#   tools/cmp170hx.sh longctx                a conversation from 7K to 252K tokens in a context window that doubles (LONG_TOP=<tokens>)
+#   tools/cmp170hx.sh needles                codes to find in 100K, 200K and 300K tokens: Nibbler beside vLLM on the same weights, and beside
+#                                            llama.cpp where its GGUF is there already; downloads and converts nothing
 #   tools/cmp170hx.sh formats                the server's speed with the dense weights as NVFP4, 8-bit and BF16
 #   tools/cmp170hx.sh report                 packs the logs: nibbler-cmp-report-<time>.tar.gz
 #   tools/cmp170hx.sh hang [boot]            after a reset: packs the last check's logs and the kernel's messages of the boot before (-1)
@@ -44,6 +47,8 @@
 #                                            CHECK_REST=1: only Flash-Next on llama.cpp, the short tasks for Qwen4 there, both models on Ollama from these GGUF files; REST_WHAT=ollama: Ollama alone;
 #                                            REST_WHAT=strata: both models on Strata (fetches its Qwen4, up to 50 GB), the short tasks on vLLM;
 #                                            REST_WHAT=flash: Flash-Next on llama.cpp from Nibbler's own weights (writes 136 GB of GGUF)
+#                                            CHECK_LONG=1: only the step longctx (crowd: of it, only four conversations at once on Flash-Next)
+#                                            CHECK_NEEDLES=1: only the step needles (COMPARE_ONLY=flash|qwen4: one model)
 #                                            CHECK_FINAL=1: the final run for both models, about an hour and a half: every test, kl, the
 #                                            comparison with all texts and sizes, HumanEval+, the tasks of tools/accuracy.py, a context
 #                                            of 200K tokens, 10 minutes of mixed load. The other servers' numbers are the stored ones
@@ -248,13 +253,13 @@ driver_same() {
     [ "$now" = "$(cat "$seen")" ] || echo "WARNING: the NVIDIA driver is $now, it was $(cat "$seen")" | tee -a "$logs/summary.txt"
 }
 run() {
-    case $1 in env | build | gpu | mem | placement | flash | flash-server | reading | compare | ollama | kernels | server | stress | formats | engines | kl | report) driver_same ;; esac
+    case $1 in env | build | gpu | mem | placement | flash | flash-server | reading | compare | ollama | kernels | server | stress | longctx | needles | formats | engines | kl | report) driver_same ;; esac
     case $1 in
     env) step env 120 bash "$0" _machine ;;
     build) NIBBLER_KEEP_GOING=1 step build 14400 bash build.sh "$name" all
            cp -- "${bin%/bin}/configure.log" "$logs/" 2> /dev/null ;;
     host)
-        for t in softfp_tests vec16_tests json_tests engine_memplan_tests engine_expertplan_tests engine_expertmove_tests kern_cpu_tests engine_ctxstore_tests fragment_tests mtp_tests engine_sha256_tests net_tests media_tests; do
+        for t in softfp_tests vec16_tests json_tests engine_memplan_tests engine_expertplan_tests engine_expertmove_tests engine_ctxgrow_tests engine_cachehost_tests kern_cpu_tests engine_ctxstore_tests fragment_tests mtp_tests engine_sha256_tests net_tests media_tests; do
             [ -x "$bin/$t" ] && step "host-$t" 300 "$bin/$t" || { [ -x "$bin/$t" ] || echo "$t: not built" | tee -a "$logs/summary.txt"; }
         done ;;
     gpu)
@@ -520,6 +525,53 @@ run() {
         local code=$?
         grep -E '^SPEED|^SKIP|^NOTE|^PASS|^FAIL| C  |power W' "$logs/stress.log" | sed 's/^/    /'
         return $code ;;
+    longctx)
+        # a conversation that outgrows the context window (check with CHECK_LONG=1; LONG_TOP=<tokens>; COMPARE_ONLY=flash|qwen4: one model)
+        local fl=${bin%/*/bin}/flash/bin with=()
+        step build 14400 bash build.sh "$name" all nibbler engine_ctxgrow_tests engine_expertmove_tests engine_cachehost_tests || return 1
+        for t in engine_ctxgrow_tests engine_expertmove_tests engine_cachehost_tests; do step "host-$t" 300 "$bin/$t" || return 1; done
+        if [ "${COMPARE_ONLY:-}" != qwen4 ]; then
+            NIBBLER_MODEL=flash-next step flash-build 7200 bash build.sh flash "$flash_parts" nibbler || return 1
+            with+=(--bin-flash "$fl/nibbler")
+        fi
+        [ "${COMPARE_ONLY:-}" = flash ] || with+=(--bin-qwen4 "$bin/nibbler")
+        [ "${CHECK_LONG:-}" != crowd ] || with+=(--crowd)
+        echo "To watch it from another terminal: tail -f $logs/longctx.log"
+        step longctx 7200 python3 -B -I tools/longctx.py --logs "$logs" --models "$NIBBLER_MODELS" --top "${LONG_TOP:-300000}" "${with[@]}"
+        local code=$?
+        grep -E '^==|^CHECK|^NOTE|^SPEED|^LOG|^PASS|^FAIL|^     window' "$logs/longctx.log" | cut -c1-330 | sed 's/^/    /'
+        return $code ;;
+    needles)
+        # are wrong answers from very long texts the model's or the engine's? (check with CHECK_NEEDLES=1; COMPARE_ONLY=flash|qwen4: one model)
+        local fl=${bin%/*/bin}/flash/bin with=(--models "$NIBBLER_MODELS" --cuda "$cuda_dir" --gcc "$gcc_dir") v=$root/toolchain/vllm l=$root/toolchain/llama.cpp-b13526/build/bin/llama-server n=4 d a='' b=''
+        if [ "${COMPARE_ONLY:-}" != flash ]; then step build 14400 bash build.sh "$name" all nibbler || return 1; with+=(--bin-qwen4 "$bin/nibbler"); fi
+        if [ "${COMPARE_ONLY:-}" != qwen4 ]; then
+            NIBBLER_MODEL=flash-next step flash-build 7200 bash build.sh flash "$flash_parts" nibbler || return 1
+            with+=(--bin-flash "$fl/nibbler")
+        fi
+        [ -n "${COMPARE_ONLY:-}" ] && with+=(--only "$COMPARE_ONLY")
+        if [ -f "$v/installed" ]; then with+=(--vllm "$v"); else echo 'vLLM is not installed (tools/get-vllm.sh): left out' | tee -a "$logs/summary.txt"; fi
+        [ -e "$NIBBLER_MODELS/qwen4-nvfp4/model-00001-of-00011.safetensors" ] && n=11
+        if [ -x "$l" ]; then
+            with+=(--llama "$l")
+            [ -f "$NIBBLER_MODELS/gguf/qwen4-nvfp4-$n.gguf" ] && with+=(--gguf "$NIBBLER_MODELS/gguf/qwen4-nvfp4-$n.gguf")
+            for d in "$NIBBLER_MODELS/gguf" "$root/toolchain/gguf"; do
+                [ ! -f "$d/flash-next-nvfp4.gguf" ] || a=$d/flash-next-nvfp4.gguf
+                [ ! -f "$d/flash-next-ngram-fp8.gguf" ] || b=$d/flash-next-ngram-fp8.gguf
+            done
+            [ -n "$a" ] && [ -n "$b" ] && with+=(--gguf-flash "$a" --gguf-table "$b")
+        fi
+        echo "To watch it from another terminal: tail -f $logs/needles.log"
+        step needles 28800 python3 -B -I tools/needles.py --logs "$logs" "${with[@]}"
+        local code=$? pid
+        # killed before it could: vLLM is stopped here, its process group, if it is still vLLM's
+        if [ -f "$logs/vllm-started" ]; then
+            pid=$(cat "$logs/vllm-started")
+            if [[ $pid =~ ^[0-9]+$ ]] && tr '\0' ' ' < "/proc/$pid/cmdline" 2> /dev/null | grep -F "$v" > /dev/null; then echo 'stopping vLLM'; kill -TERM -- "-$pid"; sleep 20; kill -KILL -- "-$pid" 2> /dev/null; fi
+            rm -f -- "$logs/vllm-started"
+        fi
+        grep -E '^SKIP|^FAIL|^NOTE' "$logs/needles.log"; grep -A 9 '^RESULT' "$logs/needles.log"
+        return $code ;;
     formats)
         if [ ! -x "$bin/nibbler" ]; then echo 'nibbler: not built' | tee -a "$logs/summary.txt"; return 1; fi
         gtest gpucheck 120 gpucheck && grep NVFP4 "$logs/gpucheck.log"
@@ -582,6 +634,9 @@ run() {
         if [ "${CHECK_READING:-0}" = 1 ]; then steps='env reading'; echo 'reading prompts: both models' | tee -a "$logs/summary.txt"; fi
         if [ "${CHECK_OLLAMA:-0}" = 1 ]; then steps='env ollama'; echo 'Ollama beside the known numbers' | tee -a "$logs/summary.txt"; fi
         if [ "${CHECK_REST:-0}" = 1 ]; then steps='env rest'; echo 'llama.cpp and Ollama: what was not measured yet' | tee -a "$logs/summary.txt"; fi
+        if [ "${CHECK_LONG:-0}" = crowd ]; then COMPARE_ONLY=flash; fi
+        if [ "${CHECK_LONG:-0}" = 1 ] || [ "${CHECK_LONG:-0}" = crowd ]; then steps='env longctx'; echo 'a conversation that outgrows the context window' | tee -a "$logs/summary.txt"; fi
+        if [ "${CHECK_NEEDLES:-0}" = 1 ]; then steps='env needles'; echo 'codes to find in very long texts: Nibbler beside other engines' | tee -a "$logs/summary.txt"; fi
         if [ "${CHECK_FINAL:-0}" = 1 ]; then
             unset COMPARE_ONLY; steps='env build host gpu mem placement flash kernels wide server flash-server engines kl compare stress'
             export COMPARE_TEXTS=all COMPARE_EXAM=1
@@ -620,7 +675,7 @@ run() {
         # --rsyncable: a small change in the sources changes a small part of the archive, so tools/update.sh fetches only that
         tar -cf - --transform 's|^|Nibbler/|' -T "$l" | gzip -6 --rsyncable > "$f.new" && gzip -t "$f.new" && mv -- "$f.new" "$f" && ls -lh "$f"
         rm -f -- "$l" SOURCE_COMMIT ;;
-    *) sed -n '2,55p' "$0" | sed 's/^# \{0,1\}//'; return 2 ;;
+    *) sed -n '2,60p' "$0" | sed 's/^# \{0,1\}//'; return 2 ;;
     esac
 }
 run "${1:-help}" "${2:-}"; exit   # bash reads no further: tools/update.sh may replace this file while it runs

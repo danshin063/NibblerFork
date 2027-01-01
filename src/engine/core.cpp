@@ -457,8 +457,16 @@ struct Core::Impl {
     float* logits = nullptr;                  // [kRows][kVocab]
     uint16_t* head_x16w = nullptr;            // wide copy rounds with the approximate head: f16 rows of the screen
     float* gdn_state = nullptr;               // [slots][30][kStateFloats]
-    uint8_t* kv_pool = nullptr;
+    uint8_t* kv_pool = nullptr;               // the pool's own memory (the load borrows it as scratch)
     int kv_pages = 0;
+    // Pages are kv_base + id * page_b: the pool's own ids start at kv_first, those of a grown window's pages lie below or between
+    // (ctxgrow.h). Fixed window: kv_base = kv_pool, kv_first = 0, kv_ids = kv_pages
+    uint8_t* kv_base = nullptr;
+    int kv_first = 0, kv_ids = 0;
+    int start_context = 0;                    // the window at the start; opt.max_context is the ceiling
+    GrowState growth;
+    GrowStop grow_said = GrowStop::none;      // the refusal logged last
+    Result<bool> grow_step(bool for_pages);
     // Key16 (CoreOptions::qsa_key16, NIBBLER_QSA_KEY16; 2026-12-17, src/kern/qsa README "Key16"): the f16 copy of the
     // group keys, one qsa::kK16Page block per KV page plus one for the leaves (block kv_pages); decode windows select
     // from it (bound16 + pick, the same groups as score + select). Its bytes count in kv_gib (kv_page_cost)
@@ -785,6 +793,12 @@ struct Core::Impl {
     cudaEvent_t x_in_done = nullptr, x_out_done = nullptr;
     uint64_t* xwhere_host = nullptr;          // pinned: what xwhere holds, or will after the copy queued last
     std::vector<uint64_t> x_before;           // the counts of earlier runs
+    struct RamPart {
+        int first = 0, blocks = 0;            // blocks of the RAM side beyond the load's own region (grow_step)
+        uint8_t *host = nullptr, *dev = nullptr;
+    };
+    std::vector<RamPart> x_more;
+    int x_ram0 = 0;                           // blocks of the load's region
     std::string x_file;                       // where they are kept; empty: nowhere
     int x_windows = 0;                        // since the counts were saved
     uint8_t* expert_at(ExpertMover::Place p, bool host) const;
@@ -942,6 +956,9 @@ struct Core::Impl {
 Result<load::LoadPlan> Core::Impl::configure() {
     if (opt.slots < 1 || opt.slots > 64) return fail("slots must be 1..64, not {}", opt.slots);
     if (opt.max_context < 256 || opt.max_context % 256) return fail("max_context must be a multiple of 256");
+    if (opt.grow_context % 256) return fail("grow_context must be a multiple of 256");
+    if (!start_context) start_context = opt.max_context;
+    if (opt.grow_context > opt.max_context) opt.max_context = opt.grow_context;   // every table by position is made for the ceiling
     load::LoadOptions lo;
     lo.main_dir = std::filesystem::path(opt.model_dir);
 #if FP4_FLASH_NEXT
@@ -1453,7 +1470,7 @@ Result<void> Core::Impl::place_experts(load::LoadOptions& lo, load::LoadPlan& pl
     bool small = opt.small_kv != 0 && sys.discrete && opt.kv_gib <= 0 && card != kExpertsAll;
     if (const char* e = std::getenv("NIBBLER_SMALL_KV"); e && *e == '0') small = false;
     if (small) {
-        opt.kv_gib = std::clamp(static_cast<double>(ld_pages + 12) * static_cast<double>(page_b) / kGiB, kSmallKvGiB, kKvAutoMinGiB);
+        opt.kv_gib = std::clamp(static_cast<double>(start_context / 256 + (mtp ? 1 : 0) + 12) * static_cast<double>(page_b) / kGiB, kSmallKvGiB, kKvAutoMinGiB);
         const double others = static_cast<double>(plan.mapped_bytes()) + (static_cast<double>(kSnapAuto) * static_cast<double>(snap_bytes)) + 40.0 * kGiB;   // 24 for experts, 16 for the system
         if (opt.host_cache_gib < 0 && !std::getenv("NIBBLER_HOST_CACHE_GIB") && opt.snapshots != 0 && static_cast<double>(sys.ram_free) > others + 8 * kGiB) host_gib = 8;
         std::fprintf(stderr, "conversation cache: %.2f GiB on the card, the rest of its room goes to experts; %.0f GiB of RAM behind it (--small-kv 0: 4 GiB on the card)\n", opt.kv_gib, host_gib);
@@ -1513,6 +1530,9 @@ Result<void> Core::Impl::place_experts(load::LoadOptions& lo, load::LoadPlan& pl
 
 // A block's address: for kernels (and the copies' card side), or the CPU's for one in RAM.
 uint8_t* Core::Impl::expert_at(ExpertMover::Place p, bool host) const {
+    if (!p.card && p.block >= x_ram0)
+        for (const RamPart& m : x_more)
+            if (p.block >= m.first && p.block < m.first + m.blocks) return (host ? m.host : m.dev) + static_cast<size_t>(p.block - m.first) * kExpertBytes;
     const load::LoadPlan& pl = w->plan();
     const load::Region& r = pl.regions[p.card ? pl.expert_card : pl.expert_ram];
     return static_cast<uint8_t*>(host && !p.card ? r.host : r.ptr) + static_cast<size_t>(p.block) * pl.expert_block_bytes;
@@ -1520,6 +1540,7 @@ uint8_t* Core::Impl::expert_at(ExpertMover::Place p, bool host) const {
 
 // After the load: the table of addresses, the streams of the moves.
 Result<void> Core::Impl::experts_open() {
+    x_ram0 = mover->ram_blocks();
     const size_t n = static_cast<size_t>(x_layers) * kern::kMoeExperts;
     auto t = arena->mapped(n * 8, "mapped: expert addresses");
     if (!t) return std::unexpected(t.error());
@@ -2064,6 +2085,21 @@ Result<void> Core::Impl::init() {
     if (mtp) FP4_TRY(mtp_experts());
     std::fprintf(stderr, "%s\n", xplan.why.c_str());
 #endif
+    // before the layers: their descriptions hold the pages' base
+    growth = GrowState{};
+    growth.map.pool = reinterpret_cast<uint64_t>(kv_pool), growth.map.page_bytes = page_b, growth.map.pool_pages = kv_pages;
+    growth.window = std::min(start_context, kv_pages * 256);
+    if (opt.grow_context > start_context && !key16) {   // the 16-bit copy of the keys has a block for the pool's own pages only
+        growth.ceiling = opt.max_context, growth.keep_ram = opt.grow_keep_gib * kGiB;
+#if FP4_FLASH_NEXT
+        if (mover) {
+            growth.map.experts = reinterpret_cast<uint64_t>(w->plan().regions[w->plan().expert_card].ptr);
+            growth.map.block_bytes = kExpertBytes, growth.map.blocks = mover->card_blocks();
+            growth.least_blocks = mover->card_blocks() / 2;
+        }
+#endif
+    }
+    kv_base = reinterpret_cast<uint8_t*>(growth.map.base()), kv_first = growth.map.first_id(), kv_ids = growth.map.ids();
     FP4_TRY(describe_layers());
     FP4_TRY(relayout());
     FP4_TRY(convert_stage2());
@@ -2077,8 +2113,9 @@ Result<void> Core::Impl::init() {
 
     slot.resize(static_cast<size_t>(opt.slots));
     saved.resize(static_cast<size_t>(opt.slots));
-    page_ref.assign(static_cast<size_t>(kv_pages), 0);
-    for (int i = kv_pages - 1; i >= 0; --i) free_pages.push_back(i);
+    std::fill_n(pages_host, static_cast<size_t>(opt.slots) * ld_pages, kv_first);   // what no page is mapped to: the pool, never an expert
+    page_ref.assign(static_cast<size_t>(kv_ids), 0);
+    for (int i = kv_pages - 1; i >= 0; --i) free_pages.push_back(kv_first + i);
     next_id.assign(static_cast<size_t>(opt.slots), -1);
     for (int s = 0; mtp && s < opt.slots; ++s) {
         mtp_page.push_back(alloc_page());
@@ -2286,9 +2323,11 @@ Result<void> Core::Impl::init() {
                                      ? std::format(" ({} rows beyond position {})", kChunkBuckets[pb - 1], part_far)
                                      : std::string());
     }
-    report += std::format("slots {}, context {} per slot, KV pool {} pages = {} tokens ({:.2f} GiB{}, {} {} B per token{}), "
+    report += std::format("slots {}, context {} per slot{}, KV pool {} pages = {} tokens ({:.2f} GiB{}, {} {} B per token{}), "
                           "snapshot pool {} x {:.1f} MiB = {:.2f} GiB pinned{}{}\n",
-                          opt.slots, opt.max_context, kv_pages, kv_pages * 256, kv_pages * double(page_b) / kGiB,
+                          opt.slots, growth.window,
+                          growth.ceiling > growth.window ? std::format(" (doubles as needed, to {} at most, while {:.1f} GiB of the RAM stay free)", growth.ceiling, growth.keep_ram / kGiB) : std::string(),
+                          kv_pages, kv_pages * 256, kv_pages * double(page_b) / kGiB,
                           kv_auto ? " auto" : "",
                           kv8 ? "int8" : "BF16", page_b / 256,
                           kvq ? std::format(", values rounded to kv8 with groups of {} (NIBBLER_KV8_EMU)", kvq)
@@ -2865,6 +2904,7 @@ Result<void> Core::Impl::layout(bool dry, size_t* total) {
 
 // Weight pointers and the kernels' layer descriptors.
 Result<void> Core::Impl::describe_layers() {
+    if (!kv_base) return fail("the KV pool has no base yet (a bug)");   // the kernels would write at page id * page bytes
     const model::TextConfig& c = w->plan().config;
     if (c.layers != kLayers || c.hidden != kH || c.vocab != kVocab) return fail("unexpected config sizes");
     kind = c.layer_kind;
@@ -2983,7 +3023,7 @@ Result<void> Core::Impl::describe_layers() {
             L.k = k, L.ld_k = qsa::kKv;
             L.v = v, L.ld_v = qsa::kKv;
             L.ik = ik, L.ld_ik = qsa::kIk;
-            L.pool = kv_pool, L.pages = pages_dev, L.ld_pages = ld_pages;
+            L.pool = kv_base, L.pages = pages_dev, L.ld_pages = ld_pages;
             L.tail = tail;
             L.qn = qn, L.iq = iq, L.scores = scores, L.ld_scores = ld_scores, L.sel = sel, L.hist = hist;
             L.part_o = part_o, L.part_ml = part_ml;
@@ -4236,7 +4276,7 @@ Result<void> Core::Impl::record(int rows, bool full, bool debug, unsigned fam, i
     }
     if (fam & kQsa) {
         // TAIL commit; it reads keep (written by the accept) after griddepcontrol.wait (src/kern/qsa README).
-        qsa::Commit cm{ctl_gpu->qslot, ws, tail, rwin, qsa::scratch_rwin(rows_max), leaf_kv, qsa::kLeafKvBytes, kv_pool,
+        qsa::Commit cm{ctl_gpu->qslot, ws, tail, rwin, qsa::scratch_rwin(rows_max), leaf_kv, qsa::kLeafKvBytes, kv_base,
                        pages_dev, ld_pages, kv8};
         cm.ikey16 = ikey16, cm.ikey16_leaf = kv_pages;   // Key16: a kept leaf's copy too
         FP4_CUDA(qsa::commit(cm, s));
@@ -5110,8 +5150,88 @@ int Core::Impl::alloc_page() {
 }
 
 void Core::Impl::release_page(int p) {
-    if (p < 0 || p >= kv_pages || page_ref[static_cast<size_t>(p)] <= 0) return;
+    if (p < 0 || p >= kv_ids || page_ref[static_cast<size_t>(p)] <= 0) return;
     if (--page_ref[static_cast<size_t>(p)] == 0) free_pages.push_back(p);
+}
+
+// A window twice as large (ctxgrow.h). No kernel may be running: called between two rounds or parts of a prompt chunk.
+Result<bool> Core::Impl::grow_step(bool for_pages) {
+    if (growth.ceiling <= 0) return false;
+    [[maybe_unused]] const auto t0 = Clock::now();
+    const int before = growth.window;
+    auto free_ram = []() -> Result<double> {
+        auto m = gpu::system_memory();
+        if (!m) return std::unexpected(m.error());
+        return static_cast<double>(m->ram_free);
+    };
+    GrowStep g;
+    double ram = 0;
+    for (;;) {
+        auto r = free_ram();
+        if (!r) return std::unexpected(r.error());
+        ram = *r, g = plan_growth(growth, ram);
+        if (!g) {
+            if (g.stop != grow_said) {
+                grow_said = g.stop;
+                const char* const why = g.stop == GrowStop::ceiling ? "it is at its largest (--ctx-max)" : g.stop == GrowStop::ram ? "too little of the RAM would stay free (--ctx-ram-gib)"
+                                      : g.stop == GrowStop::card ? "the card has no more room to give" : "an earlier step failed";
+                std::fprintf(stderr, "context window: stays at %d tokens: %s; %.1f GiB of RAM free\n", growth.window, why, ram / kGiB);
+            }
+            return growth.window > before;
+        }
+        if (g.pages > 0) break;
+        const int was = growth.window;
+        take_growth(growth, g), grow_said = GrowStop::none;   // the pool holds the larger window already
+        std::fprintf(stderr, "context window: %d -> %d tokens, the conversation cache has the room\n", was, growth.window);
+        if (!for_pages) return true;
+    }
+#if FP4_FLASH_NEXT
+    if (!mover) return false;
+    // Whatever is under way ends first: kernels, copies into the prompt path's ring, moves
+    FP4_TRY(stream.sync());
+    FP4_TRY(x_in.sync());
+    FP4_TRY(x_out.sync());
+    FP4_TRY(experts_settle());
+    FP4_TRY(lend_close());   // after it: it may lend again
+    FP4_TRY(stream.sync());
+    const ExpertMover::Shrink s = mover->shrink(g.blocks);
+    if (!s.ok || !mover->under_way().empty() || static_cast<int>(s.out.size()) != g.moved) {
+        growth.off = true;
+        std::fprintf(stderr, "context window: stays at %d tokens: the experts' places do not allow a step (a bug)\n", growth.window);
+        return false;
+    }
+    if (g.moved > 0) {
+        auto m = arena->mapped(static_cast<size_t>(g.moved) * kExpertBytes, "mapped: experts of a grown window");
+        const load::Region& first = w->plan().regions[w->plan().expert_ram];
+        // the CPU pool knows one distance between a block's two addresses
+        const bool same = m && static_cast<uint8_t*>(m->dev) - static_cast<uint8_t*>(m->host) == static_cast<uint8_t*>(first.ptr) - static_cast<uint8_t*>(first.host);
+        if (!same) {   // nothing has changed yet
+            growth.off = true;
+            std::fprintf(stderr, "context window: stays at %d tokens: %s\n", growth.window, m ? "the new RAM has another address on the card" : m.error().message.c_str());
+            return false;
+        }
+        x_more.push_back({mover->ram_blocks(), g.moved, static_cast<uint8_t*>(m->host), static_cast<uint8_t*>(m->dev)});
+    }
+    for (const ExpertMover::Move& m : s.out) FP4_CUDA(cudaMemcpyAsync(expert_at(m.to, true), expert_at(m.from, true), kExpertBytes, cudaMemcpyDeviceToHost, x_out.get()));
+    // in one stream: a block is read before it is written over
+    for (const ExpertMover::Move& m : s.within) FP4_CUDA(cudaMemcpyAsync(expert_at(m.to, true), expert_at(m.from, true), kExpertBytes, cudaMemcpyDeviceToDevice, x_out.get()));
+    FP4_TRY(x_out.sync());
+    for (const auto* v : {&s.out, &s.within})
+        for (const ExpertMover::Move& m : *v) xwhere_host[m.expert] = reinterpret_cast<uint64_t>(expert_at(m.to, false));
+    mover->shrunk(s);
+    FP4_CUDA(cudaMemcpyAsync(xwhere, xwhere_host, static_cast<size_t>(x_layers) * kern::kMoeExperts * 8, cudaMemcpyHostToDevice, stream.get()));
+    FP4_TRY(stream.sync());
+    // no address points above the card's last block any more: the room is the pool's
+    for (int id = g.from; id < g.from + g.pages; ++id) free_pages.push_back(id);
+    const int was = growth.window;
+    take_growth(growth, g), grow_said = GrowStop::none;
+    std::fprintf(stderr, "context window: %d -> %d tokens in %.0f ms: %d pages (%.2f GiB) more for conversations, %d experts went from the card to %.2f GiB of RAM, %d stay; %.1f GiB of RAM free\n",
+                 was, growth.window, std::chrono::duration<double, std::milli>(Clock::now() - t0).count(), g.pages, static_cast<double>(g.pages) * static_cast<double>(page_b) / kGiB,
+                 g.moved, g.ram / kGiB, g.blocks, (ram - g.ram) / kGiB);
+    return true;
+#else
+    return false;
+#endif
 }
 
 // KV pages for every position < upto of slot s (design A17: a page per 256 positions from the shared pool).
@@ -5119,7 +5239,7 @@ Result<void> Core::Impl::map_pages(int s, int upto) {
     SlotState& st = slot[s];
     while (static_cast<int>(st.pages.size()) * 256 < upto) {
         const int p = alloc_page();
-        if (p < 0) return fail("the KV pool is full ({} pages)", kv_pages);
+        if (p < 0) return fail("the KV pool is full ({} pages)", growth.pages());
         pages_host[static_cast<size_t>(s) * ld_pages + st.pages.size()] = p;
         st.pages.push_back(p);
     }
@@ -5518,7 +5638,7 @@ Result<void> Core::Impl::do_resume(int s, int e, std::span<const int32_t> histor
     if (static_cast<int>(pages.size()) < need) return fail("resume: {} pages for position {}", pages.size(), si.pos);
     if (si.pos >= opt.max_context) return fail("resume: position {} beyond the context", si.pos);
     for (int i = 0; i < need; ++i)
-        if (pages[static_cast<size_t>(i)] < 0 || pages[static_cast<size_t>(i)] >= kv_pages ||
+        if (pages[static_cast<size_t>(i)] < 0 || pages[static_cast<size_t>(i)] >= kv_ids ||
             page_ref[static_cast<size_t>(pages[static_cast<size_t>(i)])] <= 0)
             return fail("resume: page {} is not in use", pages[static_cast<size_t>(i)]);
 #if FP4_FLASH_NEXT
@@ -5561,10 +5681,10 @@ Result<void> Core::Impl::do_resume(int s, int e, std::span<const int32_t> histor
         if (fresh < 0) {
             for (int p : st.pages) release_page(p);
             st.pages.clear();
-            return fail("the KV pool is full ({} pages)", kv_pages);
+            return fail("the KV pool is full ({} pages)", growth.pages());
         }
-        FP4_CUDA(cudaMemcpyAsync(kv_pool + static_cast<size_t>(fresh) * page_b,
-                                 kv_pool + static_cast<size_t>(st.pages.back()) * page_b, page_b,
+        FP4_CUDA(cudaMemcpyAsync(kv_base + static_cast<size_t>(fresh) * page_b,
+                                 kv_base + static_cast<size_t>(st.pages.back()) * page_b, page_b,
                                  cudaMemcpyDeviceToDevice, cs));
         if (ikey16)   // Key16: the copy mirrors the page
             FP4_CUDA(cudaMemcpyAsync(ikey16 + static_cast<size_t>(fresh) * qsa::kK16Page,
@@ -5595,13 +5715,13 @@ Result<void> Core::Impl::host_order() {
 Result<void> Core::Impl::host_pages(std::span<const int> pages, std::span<const int> blocks, bool put) {
     if (pages.size() != blocks.size()) return fail("host tier: {} pages for {} blocks", pages.size(), blocks.size());
     for (size_t i = 0; i < pages.size(); ++i)
-        if (pages[i] < 0 || pages[i] >= kv_pages || blocks[i] < 0 || blocks[i] >= host_n)
+        if (pages[i] < 0 || pages[i] >= kv_ids || blocks[i] < 0 || blocks[i] >= host_n)
             return fail("host tier: page {} / block {} out of range", pages[i], blocks[i]);
     host_dst.clear(), host_src.clear(), host_len.clear();
     for (size_t i = 0; i < pages.size();) {
         size_t j = i + 1;
         while (j < pages.size() && pages[j] == pages[j - 1] + 1 && blocks[j] == blocks[j - 1] + 1) ++j;
-        uint8_t* pg = kv_pool + static_cast<size_t>(pages[i]) * page_b;
+        uint8_t* pg = kv_base + static_cast<size_t>(pages[i]) * page_b;
         uint8_t* bl = host_pool + static_cast<size_t>(blocks[i]) * page_b;
         host_dst.push_back(put ? bl : pg), host_src.push_back(put ? pg : bl), host_len.push_back((j - i) * page_b);
         i = j;
@@ -5780,7 +5900,7 @@ Result<void> Core::Impl::do_fingerprint(int s, Fingerprint* out) {
     for (size_t pi = 0; pi * 256 < static_cast<size_t>(st.pos); ++pi) {
         const int cells = std::min(256, st.pos - static_cast<int>(pi) * 256);
         const int groups = std::clamp(st.pos / 4 - static_cast<int>(pi) * 64, 0, 64);
-        const uint8_t* page = kv_pool + static_cast<size_t>(st.pages[pi]) * page_b;
+        const uint8_t* page = kv_base + static_cast<size_t>(st.pages[pi]) * page_b;
         for (int l = 0; l < qsa::kLayers; ++l) {
             const uint8_t* blk = page + static_cast<size_t>(l) * qsa::layer_bytes(kv8);
             const uint64_t salt = (static_cast<uint64_t>(pi) * 16 + l) << 36;
@@ -5901,7 +6021,7 @@ bool Core::plan(const CoreOptions& options, double device_before, MemoryReport* 
     r.pinned_tables = m.pinned_tables, r.pinned_buffers = m.pinned_buffers, r.pinned_host = m.host_gib * kGiB;
     r.pinned_snapshots = static_cast<double>(m.pool.snapshots) * static_cast<double>(m.snap_bytes);
     r.kv_tokens = m.pool.kv_pages * 256;
-    r.max_context = m.opt.max_context, r.slots = m.opt.slots;
+    r.max_context = m.start_context, r.slots = m.opt.slots;
     *out = std::move(r);
     return true;
 }
@@ -5992,7 +6112,7 @@ bool Core::qsa_dump(int slot, std::string* error) {
         for (int p = 0; p * 64 < groups; ++p) {
             const int id = m.slot[static_cast<size_t>(slot)].pages[static_cast<size_t>(p)];
             const int n = std::min(64, groups - p * 64);
-            if (cudaMemcpy(v.data() + static_cast<size_t>(p) * 64 * 128, m.kv_pool + static_cast<size_t>(id) * page_b + off,
+            if (cudaMemcpy(v.data() + static_cast<size_t>(p) * 64 * 128, m.kv_base + static_cast<size_t>(id) * page_b + off,
                            static_cast<size_t>(n) * 128 * 4, cudaMemcpyDeviceToHost) != cudaSuccess)
                 return bad("copy of KG");
         }
@@ -6002,7 +6122,18 @@ bool Core::qsa_dump(int slot, std::string* error) {
 }
 
 int Core::max_context() const { return impl_->opt.max_context; }
-int Core::kv_tokens() const { return impl_->kv_pages * 256; }
+int Core::kv_tokens() const { return impl_->growth.pages() * 256; }
+int Core::context() const { return impl_->growth.window; }
+const GrowState& Core::growth() const { return impl_->growth; }
+bool Core::grow(bool for_pages, bool* grown, std::string* error) {
+    auto r = impl_->grow_step(for_pages);
+    if (!r) {
+        if (error) *error = r.error().message;
+        return false;
+    }
+    *grown = *r;
+    return true;
+}
 int Core::rope_delta(int slot) const {
     return slot >= 0 && slot < impl_->opt.slots ? impl_->slot[static_cast<size_t>(slot)].delta : 0;
 }
@@ -6157,7 +6288,7 @@ std::span<const int> Core::slot_pages(int slot) const {
 }
 void Core::retain_pages(std::span<const int> pages) {
     for (int p : pages)
-        if (p >= 0 && p < impl_->kv_pages && impl_->page_ref[static_cast<size_t>(p)] > 0) ++impl_->page_ref[static_cast<size_t>(p)];
+        if (p >= 0 && p < impl_->kv_ids && impl_->page_ref[static_cast<size_t>(p)] > 0) ++impl_->page_ref[static_cast<size_t>(p)];
 }
 void Core::release_pages(std::span<const int> pages) {
     for (int p : pages) impl_->release_page(p);
@@ -6168,7 +6299,7 @@ std::vector<int> Core::take_pages(int n) {
     return v;
 }
 int Core::page_refs(int page) const {
-    return page >= 0 && page < impl_->kv_pages ? impl_->page_ref[static_cast<size_t>(page)] : 0;
+    return page >= 0 && page < impl_->kv_ids ? impl_->page_ref[static_cast<size_t>(page)] : 0;
 }
 
 int Core::host_blocks() const { return impl_->host_n; }

@@ -103,11 +103,12 @@ edits line by line, facts, codes hidden in long texts, KL divergence and perplex
 One model fits on the card. A new start stops the one before it.
 
 ```bash
-tools/server.sh start flash 72k        # faster: 2 GiB of the card for conversations, the rest for experts
-tools/server.sh start flash 200k       # long context: 5.6 GiB for conversations
-tools/server.sh start qwen4 72k
-tools/server.sh start qwen4 200k
-tools/server.sh start auto 72k         # both models at one address, see below
+tools/server.sh start auto             # both models at one address, see below; the context grows from 8k to 256k as needed
+tools/server.sh start flash            # one model
+tools/server.sh start qwen4
+tools/server.sh start auto 16k --ctx-max 128k                     # other limits for the context
+tools/server.sh start auto --max-time 120 --max-tokens 4096       # limits for an answer
+tools/server.sh start flash 200k       # the room for a long context at once: 5.6 GiB for conversations
 tools/server.sh status
 tools/server.sh log
 tools/server.sh stop
@@ -123,7 +124,7 @@ one. The names are `qwen4-35b-a3b-nibbler` and `qwen3.8-flash-next-nibbler`, in 
 - A start loads the model that ran last, the first time Qwen4. One more port is taken, `PORT` + 1 (8087), for this machine only.
 
 - Address: `http://127.0.0.1:8086/v1` (OpenAI) and `/v1/messages` (Anthropic). Flash-Next loads in about 90 s, Qwen4 in about 20 s.
-- 72k is 73,728 tokens, 200k is 204,800, prompt and answer together.
+- Context sizes: `8k` is 8,192 tokens, `256k` is 262,144, prompt and answer together.
 - `--lan` opens it to the network and makes a key in `server/api-key`; requests then carry `Authorization: Bearer <key>`.
 - With the machine: `tools/server.sh autostart on`, then once `sudo loginctl enable-linger $USER`. Off: `autostart off`.
 - Will it fit: `tools/server.sh plan flash 200k` while the card is free.

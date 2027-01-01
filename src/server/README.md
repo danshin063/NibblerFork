@@ -92,6 +92,9 @@ Beyond the route table (S14 2.2, 2.8):
   monitor record's `timings` is updated with every batch while the request runs (the engine's figures at the end).
 - `response_format` / `text.format` JSON stays refused with 400: S14 marks it OPTIONAL (question 6) and Basalt needs a
   grammar engine for it.
+- **Limits**: `max_time` (seconds from arrival, all four routes) and `max_tokens`, and the server's own `--max-time` and `--max-tokens`; the
+  smaller one counts. A cut answer is a 200 with what was written, its family's usual "length" and `limit_error` {`code`, `message`, `limit`}
+  (docs/options.md). The connection thread watches the clock and cancels the engine's request (`Generation::run_pass`).
 - **`cache_salt`** (2026-12-17, vLLM's name; servers from 2026-12-17): an optional string in a chat, completions,
   Messages or Responses body. The conversation cache shares prompt cells only between requests with the same salt:
   a request with a salt never resumes from an unsalted conversation or one with another salt, and an unsalted request
@@ -229,7 +232,7 @@ through tools\gpu.ps1 (`-Is`, because gpu.ps1 takes a bare `-I` for one of its o
 
 `nibbler [--fake] [--host 127.0.0.1] [--port 8086] [--alias id] [--models dir] [--model-dir dir] [--drafter-dir dir]
 [--w4-file file] [--api-key k] [--ctx n] [--slots n] [--kv-gib g] [--build-info text] [--late-system-as-user] [--answer-room n]
-[--thinking-loop n] [--allowed-host name] [--trusted-origin url] [--fake-speed tok/s] [--fake-read tok/s]
+[--thinking-loop n] [--max-time s] [--max-tokens n] [--allowed-host name] [--trusted-origin url] [--fake-speed tok/s] [--fake-read tok/s]
 [--fake-round n] [--fake-reply n] [--fake-think-control] [--no-vision] [--image-max-pixels n] [--image-cache-mib n]
 [--no-image-fetch]`.
 Without `--fake` it runs the real engine (refused in a build without src/engine). The tokenizer comes from the

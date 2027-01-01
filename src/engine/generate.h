@@ -109,6 +109,7 @@ public:
     bool sampled() const { return cfg_.sampling.temperature > 0.0f; }
     bool spec_rs() const { return rs_; }
     const GenConfig& config() const { return cfg_; }
+    void set_context(int n) { cfg_.n_ctx = std::min(n, core_.max_context()); }   // a window that has grown (Core::grow)
     int slot() const { return slot_; }
     int forced_pending() const { return static_cast<int>(forced_.size() - forced_at_); }   // ThinkControl ids to come
     bool in_thinking() const { return in_think_; }

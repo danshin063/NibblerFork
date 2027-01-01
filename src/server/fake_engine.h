@@ -18,6 +18,7 @@ namespace fp4::server {
 struct FakeOptions {
     int32_t slots = 8;
     int32_t n_ctx = 524288;
+    int32_t reach = 0;               // > n_ctx: Engine::context_reach, a window that can grow so far
     double decode_tok_s = 150.0;     // tokens written per second per request
     double prompt_tok_s = 6500.0;    // prompt tokens read per second
     int32_t tokens_per_round = 4;    // ids delivered per round (accepted drafts + 1); a round lasts this / decode_tok_s
@@ -54,6 +55,7 @@ public:
     Result<SlotId> submit(const RequestSpec& spec, Sink* sink) override;
     void cancel(SlotId id) override;
     StatusSnapshot status() const override;
+    int32_t context_reach() const override;
     bool think_control() const override;
     // The model view: synthetic routes (a few hot experts per layer that drift), recorded every round whether or not
     // someone reads them, with the real engine's row-to-token rule (engine_api.h RouteRecord).

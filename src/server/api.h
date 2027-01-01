@@ -41,7 +41,6 @@ struct ApiServer::Impl {
     ToolOrder tool_order;
     Vision vision;                                   // images and video; vision.images() false when off
     double since;
-    int32_t n_ctx = 0;
     std::set<std::string, std::less<>> host_names;   // names this server answers to without a key (Host check)
     net::Server http;
 

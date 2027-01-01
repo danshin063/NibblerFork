@@ -54,6 +54,7 @@ std::string show(const json::Value& v) {
 struct Params {
     bool stream = false, include_usage = false, return_progress = false, timings_per_token = false;
     int64_t max_tokens = -1;   // -1: all the room the context leaves
+    double max_time = 0;       // seconds from the request's arrival to the end of its answer; 0: no limit of its own
     Sampling sampling;
     bool seeded = false;
     bool logprobs = false;
@@ -98,6 +99,11 @@ bool read_params(const json::Value& r, Params& p, Fail& f, Api api) {
             p.max_tokens = n;
             break;
         }
+    }
+    if (const json::Value* t = r.find("max_time"); t && !t->is_null()) {
+        const double x = t->as_double();
+        if (!t->is_number() || !(x >= 0 && x <= 1e9)) return fail(f, "max_time: expected seconds >= 0 (0 = no limit), not " + show(*t), "max_time");
+        p.max_time = x;
     }
     struct Rule {
         std::string_view key, expected;
@@ -302,6 +308,13 @@ struct ThinkPlan {
     std::vector<int32_t> after;      // the forced call's opening, after </think>
 };
 
+// What may end an answer before the model does.
+struct Limits {
+    enum class Tokens : uint8_t { request, server, context } tokens = Tokens::context;   // who set the answer's token cap
+    double seconds = 0, arrived = 0;   // 0: no time limit; mono_ms() of the request's arrival
+    bool server_time = false;          // the time limit is the server's, not the request's
+};
+
 // What the first submit needs and the later passes reuse.
 struct PassBase {
     std::vector<int32_t> ids;                  // the prompt (forced opening included when thinking is off)
@@ -318,10 +331,10 @@ class Generation {
 public:
     Generation(ApiServer::Impl& s, net::Response& res, MonitorRecord& rec, const Params& p, Api api, std::string id,
                std::string_view model, std::string_view asked, std::string_view path, PassBase base, int64_t cap,
-               ThinkPlan think, bool forced, std::unique_ptr<Writer> writer)
+               const Limits& limits, ThinkPlan think, bool forced, std::unique_ptr<Writer> writer)
         : s_(s), res_(res), rec_(rec), p_(p), api_(api), chat_(api != Api::completions), id_(std::move(id)),
           asked_(asked), path_(path), base_(std::move(base)), prompt_tokens_(base_.ids.size()), cap_(cap),
-          think_(std::move(think)), forced_(forced), engine_ctl_(s.engine.think_control()), writer_(std::move(writer)),
+          limits_(limits), think_(std::move(think)), forced_(forced), engine_ctl_(s.engine.think_control()), writer_(std::move(writer)),
           stops_(p.stops), parser_(s.tok), utf_(s.tok) {
         created_ = static_cast<int64_t>(unix_now());
         JsonOut j(head_);
@@ -459,7 +472,8 @@ private:
             job.wait_take(b, 10);
             if (slot_of_ != sid && (b.has_progress || !b.ids.empty())) note_slot(sid);
             if (!gone_ && res_.cancelled()) gone_ = true;
-            if ((gone_ || stops_.hit() || cut_) && !cancel_sent) {
+            if (limits_.seconds > 0 && !timed_out_ && mono_ms() - limits_.arrived >= limits_.seconds * 1000.0) timed_out_ = true;
+            if ((gone_ || stops_.hit() || cut_ || timed_out_) && !cancel_sent) {
                 s_.engine.cancel(sid);
                 cancel_sent = true;
             }
@@ -508,7 +522,7 @@ private:
             }
             if (b.done) {
                 accumulate(b.finish);
-                if (!inject_.empty() && !gone_ && !stops_.hit() && b.finish.reason != FinishReason::error) {
+                if (!inject_.empty() && !gone_ && !timed_out_ && !stops_.hit() && b.finish.reason != FinishReason::error) {
                     write_own();
                     if (generated_ < cap_ && !ended_) {
                         flush_out();
@@ -886,14 +900,40 @@ private:
             send_json(res_, status, error_body("server_error", message));
     }
 
+    // The "limit_error" of an answer a limit cut off: which limit, for programs (code) and for people (message).
+    std::string limit_json(bool time) const {
+        std::string s;
+        JsonOut j(s);
+        const std::string whose = (time ? limits_.server_time : limits_.tokens == Limits::Tokens::server) ? "the server's" : "the request's";
+        char n[32];
+        if (time) {
+            std::snprintf(n, sizeof n, "%.10g", limits_.seconds);
+            j.obj().kv("code", "time_limit_exceeded").kv("message", "the answer was cut off at " + whose + " time limit of " + n + " s");
+            j.kv_num("limit", limits_.seconds);
+        } else if (limits_.tokens != Limits::Tokens::context && generated_ >= cap_) {
+            j.obj().kv("code", "token_limit_exceeded");
+            j.kv("message", "the answer was cut off at " + whose + " limit of " + std::to_string(cap_) + " tokens").kv_int("limit", cap_);
+        } else {
+            const int64_t end = static_cast<int64_t>(prompt_tokens_) + generated_;
+            j.obj().kv("code", "context_length_exceeded");
+            j.kv("message", "the answer was cut off at the end of the context, after " + std::to_string(end) + " tokens").kv_int("limit", end);
+        }
+        j.end_obj();
+        return s;
+    }
+
     void finish(const Finish& f) {   // out_ may hold the chunks of the last batch: they go out with the end
         std::vector<chat::Event> events;
         std::string reason;
+        // An answer that came to its own end in the round the time ran out is whole: no limit cut it.
+        const bool whole = stops_.hit() || forced_done_ || (chat_ && parser_.ended());
+        const bool late = !whole && timed_out_ && (f.reason == FinishReason::cancelled || !inject_.empty());
+        const bool full = !whole && f.reason == FinishReason::length;
         if (f.reason == FinishReason::error) {
             reason = "error";
         } else if (chat_) {
             if (!parser_.ended()) {
-                const chat::EndReason er = f.reason == FinishReason::length ? chat::EndReason::length
+                const chat::EndReason er = full || late ? chat::EndReason::length
                                            : f.reason == FinishReason::cancelled ? chat::EndReason::cancelled
                                                                                   : chat::EndReason::stop;
                 parser_.finish(er, events);
@@ -905,8 +945,10 @@ private:
             utf_.finish(piece_);
             emit_text(Cat::content, stops_.push(piece_));
             flush_stops();
-            reason = f.reason == FinishReason::length && !stops_.hit() ? "length" : "stop";
+            reason = (full || late) && !stops_.hit() ? "length" : "stop";
         }
+        // The held-back tail may still have completed a stop string.
+        const std::string limit = (full || late) && !stops_.hit() ? limit_json(late) : std::string();
         // Entries that never met text of their own (</tool_call>, a held "\n") go with the last kind of text.
         std::string tail_lp;
         if (p_.logprobs && api_ == Api::chat) {
@@ -930,6 +972,7 @@ private:
         end.completion_tokens = completion;
         end.reasoning_tokens = reasoning_tokens_;
         end.timings = timings;
+        end.limit = limit;
 
         if (f.reason == FinishReason::error) {
             error = f.error ? f.error : "the engine failed";
@@ -963,6 +1006,7 @@ private:
             out_ += "\"usage\": ";
             out_ += chat_ && p_.include_usage ? "null" : usage;
             if (chat_ && !timings.empty()) out_ += ", \"timings\": " + timings;
+            if (!limit.empty()) out_ += ", \"limit_error\": " + limit;
             out_ += "}\n\n";
             if (chat_ && p_.include_usage) {
                 chunk_begin();
@@ -1011,6 +1055,7 @@ private:
             }
             j.end_obj().end_arr().key("usage").raw(usage);
             if (chat_ && !timings.empty()) j.key("timings").raw(timings);
+            if (!limit.empty()) j.key("limit_error").raw(limit);
             j.end_obj();
             if (!gone_) send_json(res_, 200, body, id_);
         }
@@ -1060,6 +1105,8 @@ private:
     PassBase base_;
     size_t prompt_tokens_;
     int64_t cap_;
+    Limits limits_;
+    bool timed_out_ = false;
     ThinkPlan think_;
     bool forced_, engine_ctl_;
     std::unique_ptr<Writer> writer_;
@@ -1125,6 +1172,8 @@ json::Value ApiServer::Impl::arrange_tools(const json::Value& root, std::vector<
 
 void ApiServer::Impl::generate(net::Request& req, net::Response& res, Api api) {
     const double arrived = unix_now();
+    Limits limits;
+    limits.arrived = mono_ms();
     const bool chat = api != Api::completions;
     const std::string_view path = api_path(api);
     std::shared_ptr<MonitorRecord> rec = monitor.open(path, arrived);
@@ -1304,6 +1353,7 @@ void ApiServer::Impl::generate(net::Request& req, net::Response& res, Api api) {
         }
     }
 
+    const int32_t n_ctx = engine.context_reach();
     // The context fit: prompt + cap + 8 must fit, and a request is never truncated (S14 2.10).
     const auto P = static_cast<int64_t>(ids.size());
     int64_t cap = p.max_tokens;
@@ -1315,7 +1365,11 @@ void ApiServer::Impl::generate(net::Request& req, net::Response& res, Api api) {
                "context_length_exceeded");
         return;
     }
-    if (cap < 0) {
+    if (cfg.max_tokens > 0 && (cap < 0 || cap > cfg.max_tokens)) {   // the server's own limit: lowered, not refused
+        const int64_t room = n_ctx - P - 8;
+        cap = std::min<int64_t>(cfg.max_tokens, room);
+        limits.tokens = cfg.max_tokens <= room ? Limits::Tokens::server : Limits::Tokens::context;
+    } else if (cap < 0) {
         cap = n_ctx - P - 8;
     } else if (cap > n_ctx || P + cap + 8 > n_ctx) {
         refuse(400, "invalid_request_error",
@@ -1325,7 +1379,11 @@ void ApiServer::Impl::generate(net::Request& req, net::Response& res, Api api) {
                    std::to_string(n_ctx - P - 8) + " here), or a shorter conversation.",
                "context_length_exceeded");
         return;
+    } else {
+        limits.tokens = Limits::Tokens::request;
     }
+    limits.server_time = cfg.max_time > 0 && (p.max_time <= 0 || p.max_time > cfg.max_time);
+    limits.seconds = limits.server_time ? cfg.max_time : p.max_time;
 
     // The tower's rows (design 5 steps 6-7): the embedding cache, the tower for what it misses. After the context
     // check, so a request that cannot fit never runs the tower.
@@ -1390,7 +1448,7 @@ void ApiServer::Impl::generate(net::Request& req, net::Response& res, Api api) {
     else if (api == Api::responses) writer = make_responses_writer(sent, rinfo, cfg.model_id, prompt_n);
 
     Generation gen(*this, res, *rec, p, api, (chat ? "chatcmpl-" : "cmpl-") + random_hex(24), cfg.model_id, asked,
-                   path, std::move(base), cap, std::move(think), forced, std::move(writer));
+                   path, std::move(base), cap, limits, std::move(think), forced, std::move(writer));
     if (chat) gen.start_parser(thinking, prompt.tools, thinking ? std::span<const int32_t>() : std::span<const int32_t>(opening));
     auto job = std::make_unique<Job>();
     Result<SlotId> sid = engine.submit(gen.first_spec(), job.get());

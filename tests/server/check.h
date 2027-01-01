@@ -151,6 +151,8 @@ StreamReply read_chat_stream(std::string_view body);
 void test_golden(const text::Tokenizer& tok, const std::string& repo);
 void test_routes(const text::Tokenizer& tok, const std::string& repo);
 void test_errors(const text::Tokenizer& tok);
+void test_growing_context(const text::Tokenizer& tok);
+void test_limits(const text::Tokenizer& tok);
 void test_stream(const text::Tokenizer& tok, const std::string& repo);
 void test_cancel(const text::Tokenizer& tok);
 void test_parallel(const text::Tokenizer& tok);

@@ -102,6 +102,17 @@ public:
     std::vector<int> lend_end();
     int lent() const { return lent_n_; }
     void cancel() { moves_.clear(); }
+    // The card keeps its first `card_blocks` blocks only (ctxgrow.h). The coldest experts go to new RAM blocks (ids from ram_blocks()
+    // on), then those that stay leave the blocks that go for ones that have come free: `out` first, all of it done, then `within`.
+    // Nothing may be under way or lent. Only a plan: shrunk() makes it so once the copies are there. ok false: too few blocks left.
+    struct Shrink {
+        bool ok = false;
+        int card_blocks = 0;
+        std::vector<Move> out, within;
+        std::vector<int> spare;
+    };
+    Shrink shrink(int card_blocks) const;
+    void shrunk(const Shrink& s);
 
     uint64_t hits() const { return hits_; }
     uint64_t misses() const { return misses_; }

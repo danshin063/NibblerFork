@@ -14,6 +14,7 @@
 #include <string>
 #include <vector>
 
+#include "src/engine/ctxgrow.h"
 #include "src/engine/memplan.h"
 #include "src/engine/mrope.h"
 #include "src/model/dims.h"
@@ -169,6 +170,8 @@ struct CoreOptions {
     std::string w4_file = model::dev_w4_file();   // the dense_w4 side file; NIBBLER_W4_FILE overrides it (w4_open)
     int slots = 2;                  // sequences with their own state (GDN 66 MB, PLE ring 1 MB, TAIL 20 KB each)
     int max_context = 131072;       // per slot, multiple of 256
+    int grow_context = 0;           // > max_context: the window starts at max_context and doubles up to this (ctxgrow.h); 0: fixed
+    double grow_keep_gib = kGrowKeepGiB;   // a step leaves this much of the RAM free
     double kv_gib = 4.0;            // KV page pool shared by the slots (21,760 B per token, kv8 11,680; >= 0.45 GiB);
                                     // 0: auto, 4 GiB plus the free share above the block and a reserve, at most 16
                                     // (kKvAuto* in memplan.h; the server's default)
@@ -443,7 +446,14 @@ public:
     Core& operator=(const Core&) = delete;
 
     int slots() const;
-    int max_context() const;
+    int max_context() const;        // the most a slot's tables hold (with grow_context: the ceiling)
+    // The window that conversations may fill now: max_context(), or with grow_context what it has grown to.
+    int context() const;
+    const GrowState& growth() const;    // ceiling 0: a fixed window
+    // One step, a window twice as large, if a step is possible (ctxgrow.h): takes experts off the card and gives their room to the KV
+    // pool. Between two calls of window() / prompt_run(). for_pages: go on until a step adds pages. *grown says whether one was made;
+    // if not, the reason has been logged. False: the GPU failed.
+    bool grow(bool for_pages, bool* grown, std::string* error);
     int kv_tokens() const;          // capacity of the KV pool (all slots together)
     // Tokens the slot's sequence holds (its next position).
     int position(int slot) const;

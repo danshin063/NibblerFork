@@ -282,8 +282,10 @@ void test_golden(const text::Tokenizer& tok, const std::string& repo) {
             const json::Value& gb = g["response"]["body"];
             expect(res.header("x-request-id") == b["id"].as_string() && is_hex_id(b["id"].as_string(), "chatcmpl-", 24),
                    "%s: id %s, X-Request-Id %s", name.c_str(), dump(b["id"]).c_str(), res.header("x-request-id").c_str());
-            expect(keys(b.root()) == keys(gb), "%s: keys %s, Basalt %s", name.c_str(), join(keys(b.root())).c_str(),
-                   join(keys(gb)).c_str());
+            // Beyond Basalt's keys: an answer a limit cut off says which one, any other carries no such field.
+            std::vector<std::string> want_keys = keys(gb);
+            if (gb["choices"][0]["finish_reason"].as_string() == "length") want_keys.push_back("limit_error");
+            expect(keys(b.root()) == want_keys, "%s: keys %s, wanted %s", name.c_str(), join(keys(b.root())).c_str(), join(want_keys).c_str());
             const json::Value& c = b["choices"][0];
             const json::Value& gc = gb["choices"][0];
             expect(keys(c) == keys(gc), "%s: choice keys %s, Basalt %s", name.c_str(), join(keys(c)).c_str(), join(keys(gc)).c_str());

@@ -36,6 +36,67 @@ It is not needed for one user, short requests or one long conversation. It has n
 The log at the start says what was chosen: `conversation cache: 2.00 GiB on the card ... 8 GiB of RAM behind it`; without this line the old size
 is in use. The same as a variable: `NIBBLER_SMALL_KV=0`. In between: `--kv-gib 3 --host-cache-gib 8`.
 
+## A context that grows: `--ctx-max`
+
+`--ctx` is the context at the start. With `--ctx-max N`, a conversation that reaches its end doubles it: 8,192 → 16,384 → 32,768 → 65,536 →
+131,072 → 262,144 tokens, without a restart and without reading anything again. `tools/server.sh start` does this by itself, from 8,192 to
+262,144; other limits: `tools/server.sh start auto 16k --ctx-max 128k`, and `--fixed` for no growth. Flash-Next is made for 262,144 tokens at most;
+Qwen4 may be given more (`start qwen4 --ctx-max 512k`).
+
+- **When**: a prompt or an answer needs more than the context has, or conversations that run at the same time fill the cache.
+- **Condition**: after the step at least 4 GiB of the RAM are free (`--ctx-ram-gib`). Otherwise the context stays: a longer prompt gets
+  error 400 (`context_length_exceeded`), an answer ends with `length`.
+- **Flash-Next**: up to 65,536 tokens a step moves nothing, the cache's 2 GiB hold them. For 131,072 and 262,144 the room comes from the experts on
+  the card: about 1.5 and then 3.5 GiB. The least used ones move to RAM and the CPU computes them, so writing gets slower. At least half of the
+  experts stay on the card.
+- **Qwen4**: its cache is usually large enough already, so a step moves nothing.
+- The context does not shrink again; a restart brings back the size of `--ctx`.
+- `/health`: `context_window` is the size now, `max_context` what it could become with the RAM that is free. Each step is a line in the log.
+- Not together with `--qsa-key16`.
+
+`CHECK_LONG=1 tools/update.sh` or `tools/cmp170hx.sh longctx` tests it with a conversation that grows from 7K to 252K tokens;
+`CHECK_LONG=crowd` is the short form: only four conversations at once that fill Flash-Next's cache together.
+`CHECK_NEEDLES=1 tools/update.sh` or `tools/cmp170hx.sh needles` asks Nibbler and vLLM, on the same weights, for the same 90 codes in 100K, 200K
+and 300K tokens (Flash-Next: 245K): it shows whether wrong answers come from the model or from the engine.
+
+Measured on 31 December 2026, codes given back right:
+
+| Model | Engine | 100K | 200K | longest | together |
+|---|---|---|---|---|---|
+| Qwen4-35B-A3B (longest 300K) | Nibbler | 30 of 30 | 28 of 30 | 28 of 30 | 86 of 90 |
+| | vLLM | 30 of 30 | 28 of 30 | 27 of 30 | 85 of 90 |
+| | llama.cpp | 30 of 30 | 28 of 30 | 29 of 30 | 87 of 90 |
+| Qwen3.8-Flash-Next (longest 245K) | Nibbler | 29 of 30 | 25 of 30 | 23 of 30 | 77 of 90 |
+| | vLLM | 30 of 30 | 25 of 30 | 24 of 30 | 79 of 90 |
+
+All engines lose accuracy in very long texts in much the same way: a wrong answer is usually the code of another record. For exact lookups, keep
+the text near 100K tokens or check the answers.
+
+## Limits of an answer: `--max-time` and `--max-tokens`
+
+An answer that reaches a limit ends there. The client gets everything written so far, and a code that names the limit:
+
+```
+"limit_error": {"code": "time_limit_exceeded", "message": "the answer was cut off at the request's time limit of 30 s", "limit": 30}
+```
+
+| `code` | What ended the answer | Set by the request | Set for the whole server |
+| --- | --- | --- | --- |
+| `time_limit_exceeded` | the time, in seconds from the request's arrival: the queue and the reading of the prompt count too | `"max_time": 30` | `--max-time 30` |
+| `token_limit_exceeded` | the number of tokens, reasoning included | `"max_tokens": 500` (Responses: `max_output_tokens`) | `--max-tokens 500` |
+| `context_length_exceeded` | the end of the context | | |
+
+- The smaller limit counts. A request may ask for less than the server allows; when it asks for more, it gets the server's limit, not an error.
+- All four routes know both: Chat Completions, Completions, Messages and Responses. In a stream the field is in the closing event: the
+  last chunk with a `finish_reason`, `message_delta`, or `response.incomplete`.
+- The HTTP status stays 200 and the usual field says "cut off" in its own words: `finish_reason: "length"`, `stop_reason: "max_tokens"`, or
+  `status: "incomplete"`. With an error status, common client libraries drop the text and send the request again.
+- Out of time while the model still reasons or reads: the answer's text is empty, the reasoning written so far is returned. A token limit
+  keeps room for the answer (`--answer-room`), a time limit does not.
+- The time is checked between the model's steps, so an answer may end a little later, most of all while a long prompt is read.
+- With `start auto`, the time the router needs to change the model on the card is not counted.
+- `/props` shows the server's limits (`nibbler.max_tokens`, `nibbler.max_time`; 0 is none).
+
 ## Server flags
 
 | Flag | Default | What it does |
@@ -48,6 +109,8 @@ is in use. The same as a variable: `NIBBLER_SMALL_KV=0`. In between: `--kv-gib 3
 | `--models FOLDER` | `models` beside the program | the models folder |
 | `--model-dir`, `--drafter-dir`, `--w4-file` | from `--models` | separate paths: weights; DFlash 2 drafter (Q); the `dense_w4` file (Q). `NIBBLER_W4_FILE` wins over the flag |
 | `--ctx N` | 524288 | longest conversation, a multiple of 256 |
+| `--ctx-max N` | off | let the context grow while the server runs, up to N tokens: [see below](#a-context-that-grows---ctx-max) |
+| `--ctx-ram-gib G` | 4 | a step of that growth leaves so much RAM free |
 | `--slots N` | 8 | requests served at once, 1-64 |
 | `--kv-gib G` | 0 = automatic | size of the conversation cache on the card |
 | `--small-kv 0\|1` (F) | 1 | see above |
@@ -67,6 +130,8 @@ is in use. The same as a variable: `NIBBLER_SMALL_KV=0`. In between: `--kv-gib 3
 | `--image-max-pixels N`, `--image-cache-mib N` | 4194304, 512 | largest picture; picture cache |
 | `--no-image-fetch` | fetching on | do not download pictures by link |
 | `--answer-room N` | -1 | tokens of the limit kept for the answer after reasoning; 0 - none |
+| `--max-time S` | 0 = none | longest wait for a whole answer, in seconds: [see above](#limits-of-an-answer---max-time-and---max-tokens) |
+| `--max-tokens N` | 0 = none | longest answer in tokens, reasoning included, whatever a request asks for |
 | `--thinking-loop N` | 256 | so many equal tokens in a row end the reasoning; 0 - never |
 | `--late-system-as-user` | off | treat late system messages as user messages |
 | `--build-info TEXT` | its own line | the field `build_info` in `/props` |
@@ -216,13 +281,16 @@ Both models, one at a time on the card; details in [build.md](build.md#6-the-per
 | Command | What it does |
 | --- | --- |
 | `build [qwen4\|flash]` | build, and put the program into `server/bin/` |
-| `start qwen4\|flash [72k\|200k\|N] [--lan] [-- flags]` | start in the background and remember it; without arguments - the remembered one |
-| `start auto [72k\|200k\|N] [--lan]` | both models at one address: a request's `model` picks ([build.md](build.md#6-the-permanent-server)) |
+| `start ... N`, `start ... --ctx-min N` | context at the start, 8k unless given; N is tokens (`8192`) or `8k`, `16k` ... |
+| `start ... --ctx-max N`, `start ... --fixed` | how far the context may grow (256k unless given; Qwen4 up to 512k, Flash-Next 256k), or not at all; `--grow-to` is the older name |
+| `start ... --max-time S`, `start ... --max-tokens N` | limits of an answer; none unless given |
+| `start qwen4\|flash [N] [--ctx-max N] [--lan] [-- flags]` | start in the background and remember it; without arguments - the remembered one |
+| `start auto [N] [--ctx-max N] [--lan]` | both models at one address: a request's `model` picks ([build.md](build.md#6-the-permanent-server)) |
 | `stop`, `restart`, `status`, `log` | stop, start again, state, log |
 | `plan`, `print` | how much memory it will take; the command line |
 | `autostart on\|off` | start with the machine (a systemd user service) |
 
-Settings in `server/server.conf`: `MODEL`, `CTX`, `HOST`, `PORT` (8086), `SLOTS` (Qwen4 8, Flash 4), `MORE` (more flags), `ALIASES` (other model names for
+Settings in `server/server.conf`: `MODEL`, `CTX`, `GROW`, `MAX_TIME`, `MAX_TOKENS`, `HOST`, `PORT` (8086), `SLOTS` (Qwen4 8, Flash 4), `MORE` (more flags), `ALIASES` (other model names for
 `auto`), `MODELS`.
 
 ### The installed server

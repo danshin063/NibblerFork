@@ -130,6 +130,10 @@ private:
     bool prompt_slice(bool alone, std::string* error);
     bool read_piece(Running& r, bool alone, std::string* error);
     bool decode_round(std::string* error);
+    // A window that grows (Core::grow), for requests without a limit of their own (GenConfig::n_ctx 0): the slot's window reaches
+    // `upto` tokens if the core can; the pool has `pages` free pages, idle conversations going first. False: the GPU failed.
+    bool grow_window(Running& r, int upto, std::string* error);
+    bool pages_free(int pages, bool* ok, std::string* error);
     void complete(int s, int finish, const std::string& error);
     void fail_all(const std::string& error);
 

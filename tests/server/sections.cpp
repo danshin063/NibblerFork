@@ -161,6 +161,139 @@ void test_routes(const text::Tokenizer& tok, const std::string& repo) {
     clock.report("health, props, slots, models, metrics, 404/405/501, apply-template, tokenize, keys");
 }
 
+// A window that can grow: requests are measured against what it can become, the window as it is stands beside it.
+void test_growing_context(const text::Tokenizer& tok) {
+    SectionClock clock("growing context");
+    FakeOptions fo;
+    fo.n_ctx = 4096, fo.reach = 9216;
+    Rig rig(tok, fo);
+    auto r = rig.get("/health");
+    J h(r.body);
+    expect(r.status == 200 && h["max_context"].as_int64() == 9216 && h["context_window"].as_int64() == 4096, "health: both sizes");
+    expect(rig.post("/v1/chat/completions", chat_body("hi", "\"max_tokens\": 6000")).status == 200, "more than the window, within its reach");
+    expect(rig.post("/v1/chat/completions", chat_body("hi", "\"max_tokens\": 9210")).status == 400, "beyond its reach");
+    clock.report("both sizes in /health, requests beyond the window and beyond its reach");
+}
+
+// The limits of an answer, a request's own and the server's: what was written comes back with "limit_error" and its code.
+void test_limits(const text::Tokenizer& tok) {
+    SectionClock clock("limits");
+    FakeOptions fo;
+    fo.n_ctx = 4096, fo.slots = 1, fo.decode_tok_s = 200, fo.prompt_tok_s = 1e6;
+    const std::string off = "\"reasoning_effort\": \"off\"";
+    const std::string late = "time_limit_exceeded", full = "token_limit_exceeded";
+    struct Route {
+        const char *path, *body, *stop_field, *stop;   // the family's own field for "cut off"
+    };
+    const Route routes[] = {
+        {"/v1/chat/completions", R"({"messages": [{"role": "user", "content": "hi fake:tokens=1000"}], "reasoning_effort": "off")", "\"finish_reason\"", "\"length\""},
+        {"/v1/completions", R"({"prompt": "hi fake:tokens=1000")", "\"finish_reason\"", "\"length\""},
+        {"/v1/messages", R"({"messages": [{"role": "user", "content": "hi fake:tokens=1000"}], "max_tokens": 2000, "thinking": {"type": "disabled"})", "\"stop_reason\"", "\"max_tokens\""},
+        {"/v1/responses", R"({"input": "hi fake:tokens=1000", "reasoning": {"effort": "none"})", "\"status\"", "\"incomplete\""},
+    };
+    // the field and its value in any spacing
+    auto has = [](std::string_view text, std::string_view key, std::string_view value) {
+        for (size_t at = text.find(key); at != std::string_view::npos; at = text.find(key, at + 1)) {
+            size_t p = at + key.size();
+            while (p < text.size() && (text[p] == ':' || text[p] == ' ')) ++p;
+            if (text.substr(p).starts_with(value)) return true;
+        }
+        return false;
+    };
+    auto written = [](const json::Value& root) {
+        const json::Value& u = root["usage"];
+        return u["completion_tokens"].as_int64() + u["output_tokens"].as_int64();
+    };
+    {
+        Rig rig(tok, fo);
+        for (const Route& r : routes) {
+            for (const bool stream : {false, true}) {
+                const std::string more = std::string(stream ? ", \"stream\": true" : "");
+                const double t0 = now_ms();
+                const auto a = rig.post(r.path, std::string(r.body) + more + ", \"max_time\": 0.5}");
+                const double took = now_ms() - t0;
+                expect(a.status == 200 && has(a.body, "\"code\"", "\"" + late + "\"") && has(a.body, r.stop_field, r.stop), "%s stream %d: time limit: %d %s",
+                       r.path, stream, a.status, a.body.substr(a.body.size() > 400 ? a.body.size() - 400 : 0).c_str());
+                expect(took >= 480 && took < 1500, "%s stream %d: ended after %.0f ms", r.path, stream, took);
+                if (!stream) {
+                    J b(a.body);
+                    expect(b.ok && written(b.root()) > 20 && written(b.root()) < 200, "%s: what was written came back (%lld tokens)", r.path, static_cast<long long>(written(b.root())));
+                    expect(b["limit_error"]["limit"].as_double() == 0.5, "%s: the limit's size", r.path);
+                } else {
+                    expect(!has(a.body, "\"error\"", "{"), "%s: a limit is no failed stream", r.path);
+                }
+            }
+        }
+        // a limit during the read, and in the queue: an answer without text, not a hang
+        rig.engine->set_speed(200, 100);
+        std::string big = "hi";
+        for (int i = 0; i < 1000; ++i) big += " w" + std::to_string(i % 10);
+        double t0 = now_ms();
+        auto a = rig.post("/v1/chat/completions", chat_body(big, off + ", \"max_time\": 0.3"));
+        J b(a.body);
+        expect(a.status == 200 && b["limit_error"]["code"].as_string() == late && written(b.root()) == 0 && b["choices"][0]["message"]["content"].is_null(),
+               "limit during the read: %d %s", a.status, a.body.c_str());
+        expect(now_ms() - t0 < 1500, "limit during the read: ended after %.0f ms", now_ms() - t0);
+        rig.engine->set_speed(200, 1e6);
+        std::thread first([&] { rig.post("/v1/chat/completions", chat_body("hi fake:tokens=400", off)); });
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        t0 = now_ms();
+        a = rig.post("/v1/chat/completions", chat_body("hi fake:tokens=5", off + ", \"max_time\": 0.3"));
+        const double waited = now_ms() - t0;
+        b.parse(a.body);
+        expect(a.status == 200 && b["limit_error"]["code"].as_string() == late && waited < 1200, "limit in the queue: %.0f ms, %s", waited, a.body.c_str());
+        first.join();
+        // the slot is free again, and an answer within its limits carries no limit_error
+        rig.engine->set_speed(5000, 1e6);
+        a = rig.post("/v1/chat/completions", chat_body("hi fake:tokens=20", off + ", \"max_time\": 20, \"max_tokens\": 100"));
+        b.parse(a.body);
+        expect(a.status == 200 && !b.root().find("limit_error") && b["choices"][0]["finish_reason"].as_string() == "stop", "within the limits: %s", a.body.c_str());
+        // tokens: the request's own limit in every family
+        for (const auto& [path, body] : {std::pair<const char*, std::string>{"/v1/chat/completions", chat_body("hi", off + ", \"max_tokens\": 7")},
+                                         {"/v1/completions", R"({"prompt": "hi fake:tokens=50", "max_tokens": 7})"},
+                                         {"/v1/messages", R"({"messages": [{"role": "user", "content": "hi"}], "thinking": {"type": "disabled"}, "max_tokens": 7})"},
+                                         {"/v1/responses", R"({"input": "hi", "reasoning": {"effort": "none"}, "max_output_tokens": 7})"}}) {
+            a = rig.post(path, body);
+            b.parse(a.body);
+            expect(a.status == 200 && b["limit_error"]["code"].as_string() == full && b["limit_error"]["limit"].as_int64() == 7 && written(b.root()) == 7 &&
+                       b["limit_error"]["message"].as_string().find("the request's") != std::string_view::npos, "%s: 7 tokens: %s", path, a.body.c_str());
+        }
+        // no limit of anybody: the context's end has its own code
+        a = rig.post("/v1/chat/completions", chat_body("hi fake:tokens=9000", off));
+        b.parse(a.body);
+        expect(b["limit_error"]["code"].as_string() == "context_length_exceeded", "the context's end: %s", dump(b["limit_error"]).c_str());
+        for (const char* bad : {"-1", "\"5\"", "true"}) {
+            a = rig.post("/v1/chat/completions", chat_body("hi", std::string("\"max_time\": ") + bad));
+            expect(a.status == 400 && a.body.find("max_time") != std::string::npos, "max_time %s is refused: %d", bad, a.status);
+        }
+    }
+    for (const bool control : {false, true}) {   // the server's limits; thinking ended by the server or by the engine
+        fo.think_control = control;
+        ServerConfig cfg;
+        cfg.max_tokens = 50, cfg.max_time = 0.6;
+        fo.decode_tok_s = 5000;
+        Rig rig(tok, fo, cfg);
+        auto a = rig.get("/props");
+        J b(a.body);
+        expect(b["nibbler"]["max_tokens"].as_int64() == 50 && b["nibbler"]["max_time"].as_double() == 0.6, "props shows the limits");
+        for (const char* own : {"", ", \"max_tokens\": 3000", ", \"max_tokens\": 100000"}) {
+            a = rig.post("/v1/chat/completions", chat_body("hi", off + own));
+            b.parse(a.body);
+            expect(a.status == 200 && written(b.root()) == 50 && b["limit_error"]["code"].as_string() == full &&
+                       b["limit_error"]["message"].as_string().find("the server's") != std::string_view::npos, "server's tokens%s: %d %s", own, a.status, a.body.c_str());
+        }
+        a = rig.post("/v1/chat/completions", chat_body("hi", off + ", \"max_tokens\": 9"));
+        b.parse(a.body);
+        expect(written(b.root()) == 9 && b["limit_error"]["limit"].as_int64() == 9, "a request may ask for less than the server allows");
+        rig.engine->set_speed(40, 1e6);
+        a = rig.post("/v1/chat/completions", chat_body("hi fake:think=500", "\"max_time\": 60"));
+        b.parse(a.body);
+        expect(b["limit_error"]["code"].as_string() == late && b["limit_error"]["limit"].as_double() == 0.6 &&
+                   !b["choices"][0]["message"]["reasoning_content"].as_string().empty(), "server's time inside the thinking: %s", a.body.c_str());
+    }
+    clock.report("time and tokens, request's and server's, four families, streamed and not, read, queue, thinking");
+}
+
 void test_errors(const text::Tokenizer& tok) {
     SectionClock clock("errors");
     FakeOptions fo;

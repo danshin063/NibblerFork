@@ -21,6 +21,7 @@ constexpr int kMinDraftRows = 3;       // rows left for drafts below which a rou
 // snap_stride: the fork point (4) is taken only this far past the restart point (a cut costs a ring commit and a
 // snapshot entry; a shorter rest is cheap to read again)
 constexpr int kForkMin = 1024;
+constexpr int kGrowMargin = 256;       // tokens left in a window that can grow (Core::grow) below which it is asked to: more than the widest round
 
 }  // namespace
 
@@ -65,6 +66,8 @@ struct Batch::Running {
     BatchRequest req;
     State state = State::waiting;
     std::unique_ptr<Generator> gen;
+    bool follows = false;           // its limit is the core's window, which may grow (grow_window)
+    std::chrono::steady_clock::time_point asked;   // for more window, in vain
     int conv = -2;                  // conversation in the cache (-2: none)
     int cached = 0;                 // prompt tokens taken from the cache
     std::vector<int> points;        // snapshot positions inside the read, ascending
@@ -149,6 +152,28 @@ void Batch::admit() {
     }
 }
 
+bool Batch::grow_window(Running& r, int upto, std::string* error) {
+    while (core_.context() < upto) {
+        bool grown = false;
+        if (!core_.grow(false, &grown, error)) return false;
+        if (!grown) break;
+    }
+    r.req.cfg.n_ctx = core_.context();
+    if (r.gen) r.gen->set_context(core_.context());
+    return true;
+}
+
+bool Batch::pages_free(int pages, bool* ok, std::string* error) {
+    for (;;) {
+        *ok = pages <= core_.kv_free_pages() || (cache_ && cache_->make_room(pages));
+        if (*ok || core_.growth().ceiling <= 0) return true;
+        bool grown = false;
+        const int had = core_.kv_free_pages();
+        if (!core_.grow(true, &grown, error)) return false;
+        if (!grown || core_.kv_free_pages() <= had) return true;
+    }
+}
+
 // The request's conversation: a cache match (A17) or a fresh slot, the snapshot points of its read, the Generator.
 bool Batch::start_read(int s, std::string* error) {
     Running& r = *slots_[static_cast<size_t>(s)];
@@ -156,6 +181,9 @@ bool Batch::start_read(int s, std::string* error) {
     r.read_start = Clock::now();
     r.gen = std::make_unique<Generator>(core_, s);
     std::string err;
+    r.follows = r.req.cfg.n_ctx <= 0 && core_.growth().ceiling > 0;
+    // room for the prompt and the first rounds; a window that cannot grow so far may still hold the prompt
+    if (r.follows && !grow_window(r, static_cast<int>(ids.size()) + kGrowMargin, error)) return false;
     if (!r.gen->begin(ids, r.req.cfg, &err)) {
         complete(s, kDoneError, err);
         return true;
@@ -195,6 +223,14 @@ bool Batch::prepare_read(int s, bool wait, std::string* error) {
         if (!cache_->prepare(mids, P - 1, read_pages, &ready, &err, r.req.salt)) {
             *error = err;   // a failed copy: the GPU is in trouble
             return false;
+        }
+        if (ready && cache_->wants() > core_.kv_free_pages() && core_.growth().ceiling > 0) {
+            // running requests hold the pool: the read would need these pages anyway (open_read), so it grows before the conversation
+            // comes back from RAM, not after it has been given up
+            bool grown = false;
+            const int had = core_.kv_free_pages();
+            if (!core_.grow(true, &grown, error)) return false;
+            if (grown && core_.kv_free_pages() > had) continue;
         }
         if (ready) break;
         if (!wait) return true;
@@ -240,7 +276,9 @@ bool Batch::open_read(int s, std::string* error) {
     }
     // KV pages for the prompt and the first rounds (A17: idle conversations make room)
     const int need = (std::min(P + kMaxWindow, n_ctx) + 255) / 256 - static_cast<int>(core_.slot_pages(s).size());
-    if (need > core_.kv_free_pages() && !(cache_ && cache_->make_room(need))) {
+    bool room = false;
+    if (!pages_free(need, &room, error)) return false;
+    if (!room) {
         complete(s, kDoneError, "the KV pool is full");
         return true;
     }
@@ -418,6 +456,16 @@ bool Batch::decode_round(std::string* error) {
     for (size_t s = 0; s < slots_.size(); ++s)
         if (slots_[s] && slots_[s]->state == State::decoding) ds.push_back(static_cast<int>(s));
     const int n = static_cast<int>(ds.size());
+    for (const int s : ds) {   // a conversation near the end of a window that can grow
+        Running& r = *slots_[static_cast<size_t>(s)];
+        if (!r.follows) continue;
+        r.gen->set_context(core_.context());   // another request may have made it larger
+        const int left = core_.context() - 1 - core_.position(s), to_come = r.req.cfg.max_tokens > 0 ? r.req.cfg.max_tokens - r.gen->generated() : left + 1;
+        if (left >= kGrowMargin || to_come <= left) continue;
+        if (left > 0 && ms_since(r.asked) < 1000) continue;   // refused a moment ago; once more at the very end
+        if (!grow_window(r, core_.position(s) + kGrowMargin + 1, error)) return false;
+        r.asked = Clock::now();
+    }
     cost_.set_slots(cfg_.slot_costs ? n : 1);   // T(n, R) per slot count (M8), or the one-slot table + offset (M6)
     std::vector<Generator::Proposal> prop(static_cast<size_t>(n));
     std::vector<int> drafts(static_cast<size_t>(n), 0), leaves(static_cast<size_t>(n), 0);
@@ -506,7 +554,9 @@ bool Batch::decode_round(std::string* error) {
         const int upto = core_.position(s) + 1 + drafts[static_cast<size_t>(i)] + prop[static_cast<size_t>(i)].forced;
         need += std::max(0, (upto + 255) / 256 - static_cast<int>(core_.slot_pages(s).size()));
     }
-    if (need > core_.kv_free_pages() && !(cache_ && cache_->make_room(need))) {
+    bool room = false;
+    if (!pages_free(need, &room, error)) return false;
+    if (!room) {
         // the pool is full of running conversations: the newest one ends (context full)
         complete(ds.back(), kFinishLength, "");
         return true;

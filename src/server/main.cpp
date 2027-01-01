@@ -143,6 +143,9 @@ void usage() {
         "  --w4-file FILE         dense_w4 side file (overrides the one in --models; NIBBLER_W4_FILE overrides this)\n"
         "  --api-key KEY          require this key on every route but /health\n"
         "  --ctx N                context (524288)\n"
+        "  --ctx-max N            let the context grow while the server runs: it doubles whenever a conversation reaches its\n"
+        "                         end, up to N tokens, while --ctx-ram-gib stay free (default: off, it stays at --ctx)\n"
+        "  --ctx-ram-gib G        a step of that growth leaves G GiB of the RAM free (4)\n"
         "  --slots N              requests at once (8)\n"
         "  --kv-gib G             memory for the conversation cache in GiB (0: auto, 4..16 from the free GPU share)\n"
         "  --plan                 print what a start with these options would take on this PC as one line of JSON\n"
@@ -215,6 +218,9 @@ void usage() {
         "  --build-info TEXT      /props build_info (\"basalt-compatible nibbler <version>\": llmtop reads /metrics then)\n"
         "  --late-system-as-user  system messages after the first become user turns (Basalt's choice)\n"
         "  --answer-room N        tokens of a thinking request's cap kept for the answer (-1 Basalt's rule, 0 off)\n"
+        "  --max-tokens N         the longest answer in tokens, reasoning included, whatever a request asks for (0: no limit)\n"
+        "  --max-time S           the longest wait for a whole answer in seconds, counted from the request's arrival (0: no\n"
+        "                         limit). At either limit the client gets what was written and a \"limit_error\" with a code\n"
         "  --thinking-loop N      this many equal tokens in a row end the thinking (256; 0 off)\n"
         "  --allowed-host NAME    without a key: a Host name to answer besides IPs and localhost (\"*\" any)\n"
         "  --trusted-origin URL   without a key: a web page origin allowed to POST (\"*\" any)\n"
@@ -245,6 +251,7 @@ int main(int argc, char** argv) {
     bool fake = false;
     bool plan = false;   // --plan
     double kv_gib = 0;   // --kv-gib: 0 = auto
+    double grow_keep_gib = 4;   // --ctx-ram-gib
     int prompt_chunk = 0;   // --prompt-chunk: 0 = the engine's default
     bool kv8 = false;       // --kv8
     bool prompt_r16 = false;   // --prompt-r16
@@ -278,6 +285,8 @@ int main(int argc, char** argv) {
         else if (a == "--w4-file" && has) mf.w4_file = next();
         else if (a == "--api-key" && has) cfg.api_key = next();
         else if (a == "--ctx" && has) fo.n_ctx = std::atoi(next().c_str());
+        else if (a == "--ctx-max" && has) fo.reach = std::atoi(next().c_str());
+        else if (a == "--ctx-ram-gib" && has) grow_keep_gib = std::atof(next().c_str());
         else if (a == "--slots" && has) fo.slots = std::atoi(next().c_str());
         else if (a == "--kv-gib" && has) kv_gib = std::atof(next().c_str());
         else if (a == "--prompt-chunk" && has) prompt_chunk = std::atoi(next().c_str());
@@ -310,6 +319,8 @@ int main(int argc, char** argv) {
         else if (a == "--build-info" && has) cfg.build_info = next();
         else if (a == "--late-system-as-user") cfg.late_system_as_user = true;
         else if (a == "--answer-room" && has) cfg.answer_room = std::atoi(next().c_str());
+        else if (a == "--max-tokens" && has) cfg.max_tokens = std::max(0, std::atoi(next().c_str()));
+        else if (a == "--max-time" && has) cfg.max_time = std::max(0.0, std::atof(next().c_str()));
         else if (a == "--thinking-loop" && has) cfg.thinking_loop_tokens = std::atoi(next().c_str());
         else if (a == "--allowed-host" && has) cfg.allowed_hosts.push_back(next());
         else if (a == "--trusted-origin" && has) cfg.trusted_origins.push_back(next());
@@ -357,6 +368,8 @@ int main(int argc, char** argv) {
         es.drafter_dir = paths.drafter_dir;
         es.w4_file = paths.w4_file;
         es.max_context = fo.n_ctx;
+        es.max_grown_context = fo.reach;
+        es.grow_keep_gib = grow_keep_gib;
         es.slots = fo.slots;
         es.kv_gib = kv_gib;
         es.prompt_chunk = prompt_chunk;
@@ -465,8 +478,9 @@ int main(int argc, char** argv) {
                     cfg.model_id.c_str(), cfg.address.c_str(), server.port(), fo.slots, fo.n_ctx, fo.decode_tok_s,
                     fo.prompt_tok_s);
     else
-        std::printf("nibbler: engine, %s on http://%s:%u, context %d\n", cfg.model_id.c_str(), cfg.address.c_str(),
-                    server.port(), engine->status().n_ctx);
+        std::printf("nibbler: engine, %s on http://%s:%u, context %d%s\n", cfg.model_id.c_str(), cfg.address.c_str(),
+                    server.port(), engine->status().n_ctx,
+                    engine->context_reach() > engine->status().n_ctx ? (", grows to " + std::to_string(engine->context_reach()) + " as needed").c_str() : "");
     std::fflush(stdout);
 #ifdef _WIN32
     g_quit = CreateEventW(nullptr, TRUE, FALSE, nullptr);

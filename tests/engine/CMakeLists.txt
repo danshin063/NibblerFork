@@ -18,6 +18,15 @@ target_link_libraries(engine_expertplan_tests PRIVATE fp4_engine_memplan)
 add_executable(engine_expertmove_tests expertmove_tests.cpp)
 target_link_libraries(engine_expertmove_tests PRIVATE fp4_engine_memplan)
 
+# engine_ctxgrow_tests: a context window that grows while the server runs (src/engine/ctxgrow.h). CPU only, no model.
+add_executable(engine_ctxgrow_tests ctxgrow_tests.cpp)
+target_link_libraries(engine_ctxgrow_tests PRIVATE fp4_engine_memplan)
+
+# engine_cachehost_tests: the conversation cache (src/engine/cache.cpp) and its way to RAM and back on a Core made of arrays, which the
+# test defines itself: what comes back holds the right tokens, also when the pool is full or has to grow. CPU only, no model.
+add_executable(engine_cachehost_tests cachehost_tests.cpp ../../src/engine/cache.cpp ../../src/engine/mrope.cpp)
+target_include_directories(engine_cachehost_tests PRIVATE ${CMAKE_SOURCE_DIR})
+
 # engine_ctxstore_tests: conversations kept on the SSD (src/engine/ctxstore.h). CPU only, no model; with a folder it times that disk.
 add_executable(engine_ctxstore_tests ctxstore_tests.cpp)
 target_link_libraries(engine_ctxstore_tests PRIVATE fp4_engine_memplan)

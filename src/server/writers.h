@@ -19,6 +19,7 @@ struct EndInfo {
     std::string_view stop_text;       // which one
     int64_t prompt_tokens = 0, cached_tokens = 0, completion_tokens = 0, reasoning_tokens = 0;
     std::string_view timings;         // JSON text, empty without engine clocks
+    std::string_view limit;           // JSON text of "limit_error", empty unless a limit cut the answer off
 };
 
 // Every method appends the stream's bytes for the event to `out` (the caller drops them for a plain answer) and

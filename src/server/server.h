@@ -34,6 +34,10 @@ struct ServerConfig {
     // The answer room of a thinking request (S14 2.8): -1 Basalt's auto rule (max(512, cap/4), at most cap/2, for a
     // cap of 32 or more), 0 off, N that many tokens kept for the answer.
     int32_t answer_room = -1;
+    // The most one answer may take, whatever its request asks for (0: no limit): tokens, reasoning included, and seconds from the
+    // request's arrival. An answer that reaches one ends there: the client gets what was written and "limit_error" with a code.
+    int32_t max_tokens = 0;
+    double max_time = 0;
     int32_t thinking_loop_tokens = 256;              // one token this often in a row inside the thinking ends it; 0 off
     // Without an API key (S14 2.2): Host names allowed besides IPs, localhost, *.localhost and the server's own names
     // ("*" any; ".example.com" it and below), and web origins allowed to POST ("*" any page).
