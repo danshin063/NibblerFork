@@ -284,13 +284,15 @@ Both models, one at a time on the card; details in [build.md](build.md#6-the-per
 | `start ... N`, `start ... --ctx-min N` | context at the start, 8k unless given; N is tokens (`8192`) or `8k`, `16k` ... |
 | `start ... --ctx-max N`, `start ... --fixed` | how far the context may grow (256k unless given; Qwen4 up to 512k, Flash-Next 256k), or not at all; `--grow-to` is the older name |
 | `start ... --max-time S`, `start ... --max-tokens N` | limits of an answer; none unless given |
-| `start qwen4\|flash [N] [--ctx-max N] [--lan] [-- flags]` | start in the background and remember it; without arguments - the remembered one |
-| `start auto [N] [--ctx-max N] [--lan]` | both models at one address: a request's `model` picks ([build.md](build.md#6-the-permanent-server)) |
+| `start ... --localhost`, `start ... --lan` | answer this machine only, or the whole network (unless given) |
+| `start ... --api-key KEY`, `start ... --no-api-key` | ask for `Authorization: Bearer KEY`, or for no key (unless given); kept in `server/api-key` |
+| `start qwen4\|flash [N] [--ctx-max N] [-- flags]` | start in the background and remember it; without arguments - the remembered one |
+| `start auto [N] [--ctx-max N] [-- flags]` | both models at one address: a request's `model` picks ([build.md](build.md#6-the-permanent-server)) |
 | `stop`, `restart`, `status`, `log` | stop, start again, state, log |
 | `plan`, `print` | how much memory it will take; the command line |
 | `autostart on\|off` | start with the machine (a systemd user service) |
 
-Settings in `server/server.conf`: `MODEL`, `CTX`, `GROW`, `MAX_TIME`, `MAX_TOKENS`, `HOST`, `PORT` (8086), `SLOTS` (Qwen4 8, Flash 4), `MORE` (more flags), `ALIASES` (other model names for
+Settings in `server/server.conf`: `MODEL`, `CTX`, `GROW`, `MAX_TIME`, `MAX_TOKENS`, `HOST` (`0.0.0.0` or `127.0.0.1`), `KEY` (`on` or `off`), `PORT` (8086), `SLOTS` (Qwen4 8, Flash 4), `MORE` (more flags), `ALIASES` (other model names for
 `auto`), `MODELS`.
 
 ### The installed server

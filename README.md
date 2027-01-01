@@ -148,7 +148,8 @@ tools/server.sh status
 | `start qwen4`, `start flash` | one model only |
 | `start auto 16k --ctx-max 128k` | other limits for the context, which grows from 8k to 256k unless given |
 | `start auto --max-time 120 --max-tokens 4096` | limits for an answer: what was written so far comes back with an error code |
-| `start auto --lan` | open to your network, with a key in `server/api-key` |
+| `start auto --localhost` | for this machine only; unless given, the whole network can use the server |
+| `start auto --api-key mySecretKey` | ask for a key, `Authorization: Bearer mySecretKey`; unless given, none is asked for |
 | `stop`, `restart`, `status`, `log` | stop, start again, state, log |
 | `autostart on` | start with the machine |
 

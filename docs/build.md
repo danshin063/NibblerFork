@@ -108,6 +108,8 @@ tools/server.sh start flash            # one model
 tools/server.sh start qwen4
 tools/server.sh start auto 16k --ctx-max 128k                     # other limits for the context
 tools/server.sh start auto --max-time 120 --max-tokens 4096       # limits for an answer
+tools/server.sh start auto --localhost                            # for this machine only
+tools/server.sh start auto --api-key mySecretKey                  # with a key
 tools/server.sh start flash 200k       # the room for a long context at once: 5.6 GiB for conversations
 tools/server.sh status
 tools/server.sh log
@@ -125,7 +127,10 @@ one. The names are `qwen4-35b-a3b-nibbler` and `qwen3.8-flash-next-nibbler`, in 
 
 - Address: `http://127.0.0.1:8086/v1` (OpenAI) and `/v1/messages` (Anthropic). Flash-Next loads in about 90 s, Qwen4 in about 20 s.
 - Context sizes: `8k` is 8,192 tokens, `256k` is 262,144, prompt and answer together.
-- `--lan` opens it to the network and makes a key in `server/api-key`; requests then carry `Authorization: Bearer <key>`.
+- It answers every machine in the network and asks for no key. `--localhost`: this machine only. `--api-key mySecretKey`: requests must carry
+  `Authorization: Bearer mySecretKey`. The key is kept in `server/api-key` and travels unencrypted (HTTP), so this is for a network you trust.
+- Without a key, requests must name the server by an IP address, `localhost`, its host name or `<host name>.local`; another name, such as one of your router's
+  DNS: `-- --allowed-host NAME`. Web pages of other sites need a key or `-- --trusted-origin URL`.
 - With the machine: `tools/server.sh autostart on`, then once `sudo loginctl enable-linger $USER`. Off: `autostart off`.
 - Will it fit: `tools/server.sh plan flash 200k` while the card is free.
 - Settings: `server/server.conf`, then `tools/server.sh restart`.

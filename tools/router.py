@@ -508,8 +508,6 @@ def main():
         if not command:
             p.error("--backend %s: NAME=COMMAND" % b)
         models[name] = Model(name, command)
-    if a.host not in ("127.0.0.1", "localhost") and not a.key_file:
-        p.error("--host %s: other machines need a key (--key-file)" % a.host)
     r = Router(a, models)
 
     def stop(*_):

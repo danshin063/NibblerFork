@@ -1,9 +1,9 @@
 #!/bin/bash
 # server.sh - Nibbler as a permanent server on a machine with a CMP 170HX: two models, one at a time on the card.
 #   tools/server.sh build [qwen4|flash]     builds the server program (both when none is named) and puts it into server/bin/
-#   tools/server.sh start <qwen4|flash> [<size>] [--ctx-max <size>] [--lan] [-- <more options of nibbler>]
+#   tools/server.sh start <qwen4|flash> [<size>] [--ctx-max <size>] [--localhost] [--api-key <key>] [-- <more options of nibbler>]
 #                                           in the background; replaces the one that runs, and is remembered
-#   tools/server.sh start auto [<size>] [--ctx-max <size>] [--lan] [-- <more options>]
+#   tools/server.sh start auto [<size>] [--ctx-max <size>] [--localhost] [--api-key <key>] [-- <more options>]
 #                                           both models at one address: each request's "model" decides, and the card changes over
 #                                           (tools/router.py; 20 to 90 s when the other one is asked for)
 #        <size> | --ctx-min <size>          the context at the start (8k); a size is tokens or 8k, 16k ... 256k (k = 1024)
@@ -11,6 +11,8 @@
 #                                           qwen4 takes up to 512k, flash 256k. --grow-to is the older name of --ctx-max
 #        --max-time <seconds> | --max-tokens <n>   the longest wait for an answer, and the longest answer: at either the client gets
 #                                           what was written so far and an error code (none unless given; 0 takes it back)
+#        --lan | --localhost                who may connect: every machine in the network (unless given), or only this one
+#        --api-key <key> | --no-api-key     requests must carry "Authorization: Bearer <key>", or none is asked for (unless given)
 #   tools/server.sh start                   the remembered one again
 #   tools/server.sh stop | restart | status
 #   tools/server.sh log                     follows the server's log (Ctrl+C ends only the watching)
@@ -22,8 +24,9 @@
 # A conversation that reaches the end of the context doubles it, 8k -> 16k -> ... -> 256k, while 4 GiB of the RAM stay free.
 # Flash-Next: up to 64k the conversations' 2 GiB of the card are enough. For 128k and 256k experts leave the card, so it writes
 # slower from then on, until the next start. Started with more than 72k it gives the conversations that room at once.
-# --lan listens on all addresses and needs a key: it is made once and kept in server/api-key. Without it: this machine only.
-# Settings are lines NAME=value in server/server.conf: MODEL CTX GROW MAX_TIME MAX_TOKENS HOST PORT SLOTS MORE, and for auto
+# Without --localhost and without --api-key everybody in the network can use the server. A key is kept in server/api-key (only you can
+# read it) and remembered like the other settings; naming a model in a start begins again without one.
+# Settings are lines NAME=value in server/server.conf: MODEL CTX GROW MAX_TIME MAX_TOKENS HOST (0.0.0.0 or 127.0.0.1) KEY (on or off) PORT SLOTS MORE, and for auto
 # ALIASES: other names for the models, such as claude-*=flash,gpt-*=qwen4 (without it an unknown name is an error). Models folder: NIBBLER_MODELS, else MODELS there,
 # else the one of the installation, else /mnt/1tbm2ssd/NibblerModels. No root; the NVIDIA driver is not touched.
 set -euo pipefail
@@ -32,7 +35,7 @@ home=${NIBBLER_SERVER_HOME:-$root/server}
 conf=$home/server.conf unit=nibbler-server.service
 unit_file=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/$unit
 die() { echo "$*" >&2; exit 1; }
-usage() { sed -n '2,29p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 2; }
+usage() { sed -n '2,31p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 2; }
 
 # 8192 or 8k -> 8192
 size() {
@@ -40,10 +43,25 @@ size() {
     echo $((10#${BASH_REMATCH[1]} * (${#BASH_REMATCH[2]} ? 1024 : 1)))
 }
 
+local_only() { [ "$HOST" = 127.0.0.1 ] || [ "$HOST" = localhost ]; }
+# the key into the variable key: the one just given, else the one kept; empty when none is asked for
+new_key=''
+the_key() {
+    key=''
+    case $KEY in
+        on) key=${new_key:-$(cat "$home/api-key" 2> /dev/null || true)}
+            [ -n "$key" ] || die "KEY=on, but no key in $home/api-key: start with --api-key <key>" ;;
+        off) ;;
+        *) die "KEY=$KEY in $conf: on or off" ;;
+    esac
+}
 value() { sed -n "s/^$1=//p" "$conf" 2> /dev/null | tail -n 1 || true; }
 settings() {
-    MODEL=$(value MODEL) CTX=$(value CTX) GROW=$(value GROW) MAX_TIME=$(value MAX_TIME) MAX_TOKENS=$(value MAX_TOKENS) HOST=$(value HOST) PORT=$(value PORT) SLOTS=$(value SLOTS) MORE=$(value MORE) ALIASES=$(value ALIASES) MODELS=${NIBBLER_MODELS:-$(value MODELS)}
-    CTX=${CTX:-8192} GROW=${GROW:-262144} MAX_TIME=${MAX_TIME:-0} MAX_TOKENS=${MAX_TOKENS:-0} HOST=${HOST:-127.0.0.1} PORT=${PORT:-8086}
+    MODEL=$(value MODEL) CTX=$(value CTX) GROW=$(value GROW) MAX_TIME=$(value MAX_TIME) MAX_TOKENS=$(value MAX_TOKENS) HOST=$(value HOST) KEY=$(value KEY) PORT=$(value PORT) SLOTS=$(value SLOTS) MORE=$(value MORE) ALIASES=$(value ALIASES) MODELS=${NIBBLER_MODELS:-$(value MODELS)}
+    CTX=${CTX:-8192} GROW=${GROW:-262144} MAX_TIME=${MAX_TIME:-0} MAX_TOKENS=${MAX_TOKENS:-0} PORT=${PORT:-8086}
+    # settings of before there was KEY: open to the network meant with a key, and it stays so
+    if [ -z "$KEY" ]; then KEY=off; if [ -n "$HOST" ] && ! local_only && [ -s "$home/api-key" ]; then KEY=on; fi; fi
+    HOST=${HOST:-0.0.0.0}
     if [ -z "$MODELS" ]; then
         MODELS=$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1])).get("modelsDir") or "")' "$root/installed/settings.json" 2> /dev/null || true)
         MODELS=${MODELS:-/mnt/1tbm2ssd/NibblerModels}
@@ -51,8 +69,12 @@ settings() {
 }
 save() {
     mkdir -p "$home"
+    if [ -n "$new_key" ]; then
+        (umask 077; : > "$home/api-key.new"; chmod 600 "$home/api-key.new"; printf '%s\n' "$new_key" > "$home/api-key.new")
+        mv -f -- "$home/api-key.new" "$home/api-key"
+    fi
     { echo '# written by tools/server.sh start; change it and run tools/server.sh restart'
-      printf '%s=%s\n' MODEL "$MODEL" CTX "$CTX" GROW "$GROW" MAX_TIME "$MAX_TIME" MAX_TOKENS "$MAX_TOKENS" HOST "$HOST" PORT "$PORT" SLOTS "$SLOTS" MORE "$MORE" ALIASES "$ALIASES" MODELS "$MODELS"; } > "$conf.new"
+      printf '%s=%s\n' MODEL "$MODEL" CTX "$CTX" GROW "$GROW" MAX_TIME "$MAX_TIME" MAX_TOKENS "$MAX_TOKENS" HOST "$HOST" KEY "$KEY" PORT "$PORT" SLOTS "$SLOTS" MORE "$MORE" ALIASES "$ALIASES" MODELS "$MODELS"; } > "$conf.new"
     mv -f -- "$conf.new" "$conf"
 }
 
@@ -83,10 +105,8 @@ command_line() {
     [[ $MAX_TOKENS =~ ^[0-9]{1,9}$ ]] || die "MAX_TOKENS=$MAX_TOKENS: tokens, 0 for no limit"
     if [[ $MAX_TIME =~ [1-9] ]]; then cmd+=(--max-time "$MAX_TIME"); fi
     if [[ $MAX_TOKENS =~ [1-9] ]]; then cmd+=(--max-tokens "$MAX_TOKENS"); fi
-    if [ "$HOST" != 127.0.0.1 ] && [ "$HOST" != localhost ]; then
-        [ -s "$home/api-key" ] || die "No key in $home/api-key: start with --lan makes one"
-        cmd+=(--api-key "$(cat "$home/api-key")")
-    fi
+    the_key
+    if [ -n "$key" ]; then cmd+=(--api-key "$key"); fi      # for auto inside as well: the router passes requests on as they came
     local more=()
     read -r -a more <<< "$MORE" || true
     cmd+=("${more[@]}")
@@ -94,20 +114,17 @@ command_line() {
 # auto: the router at HOST:PORT; the model's own server behind it, on this machine only and one port further
 auto_line() {
     command -v python3 > /dev/null || die 'start auto needs python3'
-    local host=$HOST port=$PORT m router a list=()
+    local host=$HOST port=$PORT m router a list=() open=()
+    local_only || open=(--allowed-host host.docker.internal)      # what a container calls this machine; a server open to the network knows it by itself
     router=(python3 -B -I "$root/tools/router.py" --host "$host" --port "$port" --backend-port "$((port + 1))" --state "$home/router-model")
     for m in qwen4 flash; do
         MODEL=$m HOST=127.0.0.1 PORT=$((port + 1))
         command_line
-        # the same key inside: the router passes requests on as they came
-        if [ "$host" != 127.0.0.1 ] && [ "$host" != localhost ]; then
-            [ -s "$home/api-key" ] || die "No key in $home/api-key: start with --lan makes one"
-            cmd+=(--api-key "$(cat "$home/api-key")")
-        fi
+        cmd+=("${open[@]}")
         router+=(--backend "$m=$(printf '%q ' "${cmd[@]}")")
     done
     MODEL=auto HOST=$host PORT=$port
-    if [ "$host" != 127.0.0.1 ] && [ "$host" != localhost ]; then router+=(--key-file "$home/api-key"); fi
+    if [ "$KEY" = on ]; then router+=(--key-file "$home/api-key"); fi
     IFS=, read -r -a list <<< "$ALIASES" || true
     for a in "${list[@]}"; do router+=(--alias "$a"); done
     cmd=("${router[@]}")
@@ -141,6 +158,20 @@ stop() {
     die "Process $p did not end within 60 s. To end it at once: kill -KILL $p"
 }
 where() { local h=$HOST; [ "$h" != 0.0.0.0 ] || h=127.0.0.1; echo "http://$h:$PORT"; }
+# who can use the server, in words
+access() {
+    local a at=''
+    if local_only; then echo 'For this machine only'
+    else
+        if [ "$HOST" = 0.0.0.0 ]; then      # without the bridges of Docker and the like
+            for a in $(ip -o -4 addr show scope global 2> /dev/null | awk '$2 !~ /^(docker|br-|veth|virbr)/ { sub("/.*", "", $4); print $4 }' || true); do at+=" http://$a:$PORT/v1"; done
+        else at=" http://$HOST:$PORT/v1"; fi
+        echo "Open to the network:${at:- port $PORT}"
+    fi
+    if [ "$KEY" = on ]; then echo "It asks for the key in $home/api-key (Authorization: Bearer <key>)"
+    elif local_only; then echo 'It asks for no key'
+    else echo 'It asks for no key: everybody in the network can use it. To change that: --api-key <key> or --localhost'; fi
+}
 start() {
     command_line; check_files
     running > /dev/null && stop
@@ -174,7 +205,7 @@ start() {
             local real; real=$(curl -fsS -m 5 "$(where)/health" 2> /dev/null | grep -o '"max_context":[0-9]*' | tr -dc 0-9 || true)
             if [ -n "$real" ] && [ "$real" -gt "$CTX" ]; then echo "The context grows as needed, to $real tokens with the RAM that is free now"; fi
             if [ -n "$real" ] && [ "$real" -lt "$CTX" ]; then echo "NOTE: the server has room for $real tokens, not $CTX" >&2; fi
-            if [ "$HOST" != 127.0.0.1 ]; then echo "Key: $(cat "$home/api-key")"; fi
+            access
             return 0
         fi
         if [ $((SECONDS - t0)) -gt 3 ] && ! running > /dev/null; then break; fi
@@ -253,7 +284,7 @@ case ${1:-} in
     build) build "${2:-}" ;;
     start | print | plan)
         what=$1; shift
-        case ${1:-} in qwen4 | flash | auto) MODEL=$1 CTX=8192 GROW=262144 MAX_TIME=0 MAX_TOKENS=0 SLOTS='' MORE='' HOST=127.0.0.1; shift ;; esac
+        case ${1:-} in qwen4 | flash | auto) MODEL=$1 CTX=8192 GROW=262144 MAX_TIME=0 MAX_TOKENS=0 SLOTS='' MORE='' HOST=0.0.0.0 KEY=off; shift ;; esac
         most_given=''
         while [ $# -gt 0 ]; do
             case $1 in
@@ -262,9 +293,12 @@ case ${1:-} in
                 --ctx-max | --grow-to) [ -n "${2:-}" ] || usage; GROW=$(size "$2") most_given=1; shift ;;
                 --max-time) [[ ${2:-} =~ ^[0-9]+([.][0-9]+)?$ ]] || usage; MAX_TIME=$2; shift ;;
                 --max-tokens) [[ ${2:-} =~ ^[0-9]{1,9}$ ]] || usage; MAX_TOKENS=$2; shift ;;
-                --lan)
-                    HOST=0.0.0.0
-                    if [ ! -s "$home/api-key" ]; then mkdir -p "$home"; (umask 077; od -An -N24 -tx1 /dev/urandom | tr -d ' \n' > "$home/api-key"); fi ;;
+                --lan) HOST=0.0.0.0 ;;
+                --localhost) HOST=127.0.0.1 ;;
+                --api-key)      # one word of plain characters: a header carries it
+                    (LC_ALL=C; [[ ${2:-} =~ ^[!-~]{1,512}$ && $2 != -* ]]) || die '--api-key <key>: letters, digits and signs without spaces, not beginning with "-"'
+                    new_key=$2 KEY=on; shift ;;
+                --no-api-key) new_key='' KEY=off ;;
                 --) shift; MORE=$*; break ;;
                 [0-9]*) CTX=$(size "$1") ;;
                 *) usage ;;
@@ -284,6 +318,7 @@ case ${1:-} in
     status)
         if p=$(running); then
             echo "$MODEL, context $CTX, process $p, $(where)/v1: $(curl -fsS -m 5 "$(where)/health" 2> /dev/null || echo 'still loading')"
+            access
             nvidia-smi --query-gpu=memory.used,memory.total,temperature.gpu,power.draw --format=csv,noheader 2> /dev/null || true
         else echo 'not running'; exit 3; fi ;;
     log) tail -n 40 -F "$home/server.log" ;;
